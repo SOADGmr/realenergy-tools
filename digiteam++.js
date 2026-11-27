@@ -5,8 +5,8 @@
 // @version      4.1.1
 // @description  Cache local diário + Google Sheets + cálculo de US em tempo real (CSI/COD multiplicador, Rural, Moto, Hora de Execução) + correção inteligente de Ramal + varredura 1 min + filtro de equipes + 6 meses
 // @match        *://*.digiteam.com.br/views/demand/order-dispatch*
-// @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
-// @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
+// @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
+// @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
