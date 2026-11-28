@@ -1,153 +1,175 @@
 // ==UserScript==
-// @name         Login Automático - Painel de Bordo
-// @namespace    marco.guedes.e259671.autologin
-// @version      2.2
-// @description  Realiza o login automático no Painel de Bordo da Cemig quando a sessão expira.
+// @name         Auto Login CEMIG - Painel de Bordo
+// @namespace    http://tampermonkey.net/
+// @version      2.4.0
+// @description  Login automático com suporte a Contratada/CNPJ, interface amigável para atualização de credenciais, Heartbeat anti-loop e sinalização instantânea pós-login.
 // @author       Marco Antônio Guedes
 // @match        https://geo.cemig.com.br/painel_de_bordo/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/Autologin%20Painel%20de%20Bordo.js
+// @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/Autologin%20Painel%20de%20Bordo.js
 // ==/UserScript==
 
 (function() {
     'use strict';
 
+    const DEFAULT_CNPJ = '41.116.138/0001-38';
+
+    const KEYS = {
+        USER: 'cemig_usuario_salvo',
+        PASS: 'cemig_senha_salva',
+        CNPJ: 'cemig_cnpj_salvo',
+        ATTEMPT: 'cemig_tentativa_login',
+        AUTOCLOSE: 'cemig_autoclose_tab',
+        LAST_SEEN: 'cemig_login_last_seen',
+        SUCCESS_SIGNAL: 'cemig_login_success_signal'
+    };
+
     const isLoginPage = window.location.href.toLowerCase().includes('/account');
 
     if (!isLoginPage) {
-        // Se NÃO é a página de login, verifica se a aba foi aberta apenas para reautenticar
-        if (sessionStorage.getItem('cemig_autoclose_tab') === 'true') {
-            sessionStorage.removeItem('cemig_autoclose_tab'); // Limpa a flag por segurança
-            window.close(); // Fecha a aba
+        sessionStorage.removeItem(KEYS.ATTEMPT);
+        localStorage.removeItem(KEYS.LAST_SEEN);
+        localStorage.setItem(KEYS.SUCCESS_SIGNAL, Date.now().toString());
+
+        if (sessionStorage.getItem(KEYS.AUTOCLOSE) === 'true') {
+            sessionStorage.removeItem(KEYS.AUTOCLOSE);
+            window.close();
         }
-        return; // Interrompe a execução do script para não interferir nas outras páginas
+        return;
     }
 
-    // Se a URL contiver a tag de autoclose, salva a intenção de fechar na memória DESTA aba
     if (window.location.search.includes('autoclose=true')) {
-        sessionStorage.setItem('cemig_autoclose_tab', 'true');
+        sessionStorage.setItem(KEYS.AUTOCLOSE, 'true');
     }
 
-    // Sistema de "Heartbeat" (Batimento cardíaco)
-    // Avisa outras abas (como o Painel de Bordo) que a tela de login está ativa e em foco
     function keepAlive() {
-        localStorage.setItem('cemig_login_last_seen', Date.now().toString());
+        localStorage.setItem(KEYS.LAST_SEEN, Date.now().toString());
     }
-    keepAlive(); // Chama imediatamente ao carregar
-    setInterval(keepAlive, 5000); // Continua atualizando a cada 5 segundos
-
-    // Chaves para salvar os dados
-    const KEY_USER = "cemig_usuario_salvo";
-    const KEY_PASS = "cemig_senha_salva";
-    const KEY_ATTEMPT = "cemig_tentativa_login";
+    keepAlive();
+    setInterval(keepAlive, 4000);
 
     window.addEventListener('load', function() {
-        // Pega os dados salvos (se não existir, retorna vazio)
-        let savedUser = GM_getValue(KEY_USER, "");
-        let savedPass = GM_getValue(KEY_PASS, "");
+        const savedUser = GM_getValue(KEYS.USER, '');
+        const savedPass = GM_getValue(KEYS.PASS, '');
+        const savedCnpj = GM_getValue(KEYS.CNPJ, DEFAULT_CNPJ) || DEFAULT_CNPJ;
+        const justAttempted = sessionStorage.getItem(KEYS.ATTEMPT);
+        const hasServerError = Boolean(document.querySelector('.alert-danger'));
 
-        // Verifica se acabamos de tentar fazer um login
-        let justAttempted = sessionStorage.getItem(KEY_ATTEMPT);
-
-        if (justAttempted) {
-            // Se tentou logar e a página recarregou na tela de login, a senha está errada!
-            sessionStorage.removeItem(KEY_ATTEMPT); // Limpa a tentativa
-            mostrarInterfaceAtualizacao(false); // Mostra o botão de atualizar
-        } else if (savedUser !== "" && savedPass !== "") {
-            // Se tem dados salvos e não falhou recentemente, tenta logar
-            realizarLogin(savedUser, savedPass);
+        if (justAttempted || hasServerError) {
+            sessionStorage.removeItem(KEYS.ATTEMPT);
+            mostrarInterfaceAtualizacao(false);
+        } else if (savedUser !== '' && savedPass !== '') {
+            // Aguarda um breve instante para o jQuery/maskedinput da página inicializar o campo CNPJ
+            setTimeout(() => realizarLogin(savedUser, savedPass, savedCnpj), 150);
         } else {
-            // Primeira vez usando o script (não tem dados salvos)
             mostrarInterfaceAtualizacao(true);
         }
     });
 
-    // Função que preenche os campos e clica em Entrar
-    function realizarLogin(usuario, senha) {
-        let inputUser = document.getElementById('usuario');
-        let inputPass = document.getElementById('senha');
+    function realizarLogin(usuario, senha, cnpj = DEFAULT_CNPJ) {
+        try {
+            const inputUser = document.getElementById('usuario');
+            const inputPass = document.getElementById('senha');
+            const inputContratada = document.getElementById('contratada');
+            const inputMarcouContratada = document.getElementById('marcouContratada');
+            const inputCnpj = document.getElementById('CNPJ');
+            const btnSubmit = document.querySelector('.btn-signin');
 
-        if(inputUser && inputPass) {
-            inputUser.value = usuario;
-            inputPass.value = senha;
+            if (inputUser && inputPass && btnSubmit) {
+                const cnpjFinal = (cnpj || DEFAULT_CNPJ).trim();
 
-            // Dispara o evento 'keyup' para o script original da página identificar se é "Contratada" ou não
-            inputUser.dispatchEvent(new KeyboardEvent('keyup', {'key':'a'}));
+                inputUser.value = usuario;
+                inputPass.value = senha;
 
-            // Marca que estamos tentando logar
-            sessionStorage.setItem(KEY_ATTEMPT, "true");
+                // Marca "Contratada?" e sincroniza o campo oculto exigido pelo back-end da CEMIG
+                // Nota: não disparamos keyup em #usuario, pois o script nativo desmarca #contratada para matrículas que começam com "e"
+                if (inputContratada) {
+                    inputContratada.checked = true;
+                }
+                if (inputMarcouContratada) {
+                    inputMarcouContratada.value = '1';
+                }
+                if (inputCnpj) {
+                    inputCnpj.style.display = 'block';
+                    inputCnpj.setAttribute('required', 'required');
+                    inputCnpj.value = cnpjFinal;
+                    inputCnpj.dispatchEvent(new Event('input', { bubbles: true }));
+                    inputCnpj.dispatchEvent(new Event('change', { bubbles: true }));
+                }
 
-            // Clica no botão de login
-            document.querySelector('.btn-signin').click();
+                sessionStorage.setItem(KEYS.ATTEMPT, 'true');
+                btnSubmit.click();
+            }
+        } catch (err) {
+            console.error('[Auto Login CEMIG] Erro ao executar login automático:', err);
+            mostrarInterfaceAtualizacao(false);
         }
     }
 
-    // Função que cria o botão e o formulário amigável na tela
     function mostrarInterfaceAtualizacao(primeiraVez) {
-        let container = document.querySelector('.card-container');
-        if(!container) return;
+        const container = document.querySelector('.card-container');
+        if (!container) return;
 
-        // Se a senha estiver errada, mostra um aviso vermelho
         if (!primeiraVez) {
-            let aviso = document.createElement('p');
-            aviso.innerHTML = '<strong style="color:#d9534f;">Login falhou! A senha pode estar incorreta ou expirada.</strong>';
-            aviso.style.textAlign = 'center';
+            const aviso = document.createElement('div');
+            aviso.style.cssText = 'background:#fee2e2; color:#991b1b; border:1px solid #f87171; padding:10px; border-radius:4px; text-align:center; font-weight:600; margin-bottom:12px; font-size:13px;';
+            aviso.textContent = 'Login automático falhou. A senha pode estar incorreta ou expirada.';
             container.insertBefore(aviso, container.firstChild);
         }
 
-        // Cria o botão "Mudei Minha Senha"
-        let btnUpdate = document.createElement('button');
-        btnUpdate.innerText = primeiraVez ? "Configurar Login Automático" : "Mudei Minha Senha";
-        btnUpdate.className = "btn btn-lg btn-warning btn-block"; // Usa as classes nativas da página
-        btnUpdate.style.marginTop = "15px";
-        btnUpdate.style.fontSize = "14px";
-        btnUpdate.style.padding = "0";
+        const btnUpdate = document.createElement('button');
+        btnUpdate.type = 'button';
+        btnUpdate.textContent = primeiraVez ? 'Configurar Login Automático' : 'Atualizar Senha Salva';
+        btnUpdate.className = 'btn btn-lg btn-warning btn-block';
+        btnUpdate.style.cssText = 'margin-top: 15px; font-size: 14px; font-weight: 600; padding: 8px 12px; border-radius: 4px;';
 
-        // Ação ao clicar no botão
         btnUpdate.onclick = function(e) {
             e.preventDefault();
-            btnUpdate.style.display = 'none'; // Esconde o botão
+            btnUpdate.style.display = 'none';
 
-            // Cria um painelzinho para digitar a nova senha
-            let formHtml = `
-                <div id="painel-novas-creds" style="margin-top: 15px; padding: 15px; border: 1px solid #ddd; border-radius: 4px; background: #f9f9f9;">
-                    <p style="text-align: center; font-weight: bold; margin-bottom: 10px;">Atualizar Credenciais</p>
-                    <input type="text" id="novo_usuario" class="form-control" placeholder="Usuário" value="${GM_getValue(KEY_USER, "")}" style="margin-bottom: 10px;" required>
+            const savedCnpj = GM_getValue(KEYS.CNPJ, DEFAULT_CNPJ) || DEFAULT_CNPJ;
+
+            const formHtml = `
+                <div id="painel-novas-creds" style="margin-top: 15px; padding: 15px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb;">
+                    <p style="text-align: center; font-weight: 700; margin-bottom: 10px; color: #111827;">Configurar Credenciais CEMIG</p>
+                    <div id="creds-feedback-msg" style="display:none; color:#b91c1c; font-size:12px; text-align:center; margin-bottom:8px; font-weight:600;"></div>
+                    <input type="text" id="novo_usuario" class="form-control" placeholder="Matrícula / Usuário" value="${GM_getValue(KEYS.USER, '')}" style="margin-bottom: 10px;" required>
                     <input type="password" id="nova_senha" class="form-control" placeholder="Nova Senha" style="margin-bottom: 10px;" required>
-                    <button id="btn_salvar_creds" class="btn btn-success btn-block">Salvar e Entrar</button>
-                    <button id="btn_cancelar_creds" class="btn btn-default btn-block" style="margin-top:5px;">Cancelar</button>
+                    <input type="text" id="novo_cnpj" class="form-control" placeholder="CNPJ da Contratada" value="${savedCnpj}" style="margin-bottom: 12px;" required>
+                    <button type="button" id="btn_salvar_creds" class="btn btn-success btn-block" style="font-weight:600;">Salvar e Entrar</button>
+                    <button type="button" id="btn_cancelar_creds" class="btn btn-default btn-block" style="margin-top: 6px;">Cancelar</button>
                 </div>
             `;
             container.insertAdjacentHTML('beforeend', formHtml);
 
-            // Ação do botão Salvar
             document.getElementById('btn_salvar_creds').onclick = function(ev) {
                 ev.preventDefault();
-                let userVal = document.getElementById('novo_usuario').value.trim();
-                let passVal = document.getElementById('nova_senha').value.trim();
+                const userVal = document.getElementById('novo_usuario').value.trim();
+                const passVal = document.getElementById('nova_senha').value.trim();
+                const cnpjVal = document.getElementById('novo_cnpj').value.trim();
+                const feedback = document.getElementById('creds-feedback-msg');
 
-                if (userVal !== "" && passVal !== "") {
-                    // Salva os dados no navegador de forma persistente
-                    GM_setValue(KEY_USER, userVal);
-                    GM_setValue(KEY_PASS, passVal);
-
-                    // Remove o painel e tenta logar com os novos dados
+                if (userVal !== '' && passVal !== '' && cnpjVal !== '') {
+                    GM_setValue(KEYS.USER, userVal);
+                    GM_setValue(KEYS.PASS, passVal);
+                    GM_setValue(KEYS.CNPJ, cnpjVal);
                     document.getElementById('painel-novas-creds').remove();
-                    realizarLogin(userVal, passVal);
+                    realizarLogin(userVal, passVal, cnpjVal);
                 } else {
-                    alert("Por favor, preencha o usuário e a senha.");
+                    feedback.textContent = 'Preencha usuário, senha e CNPJ para continuar.';
+                    feedback.style.display = 'block';
                 }
             };
 
-            // Ação do botão Cancelar
             document.getElementById('btn_cancelar_creds').onclick = function(ev) {
                 ev.preventDefault();
                 document.getElementById('painel-novas-creds').remove();
-                btnUpdate.style.display = 'block'; // Mostra o botão amarelo de novo
+                btnUpdate.style.display = 'block';
             };
         };
 
-        // Adiciona o botão ao final do card de login
         container.appendChild(btnUpdate);
     }
 
