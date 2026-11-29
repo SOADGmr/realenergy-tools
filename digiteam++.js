@@ -2,7 +2,7 @@
 // @name         Digiteam - Monitor de Tags, Ramal & Produção US
 // @namespace    marco.guedes.e259671
 // @author       Marco Guedes
-// @version      4.1.1
+// @version      4.1.2
 // @description  Cache local diário + Google Sheets + cálculo de US em tempo real (CSI/COD multiplicador, Rural, Moto, Hora de Execução) + correção inteligente de Ramal + varredura 1 min + filtro de equipes + 6 meses
 // @match        *://*.digiteam.com.br/views/demand/order-dispatch*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
@@ -1081,65 +1081,72 @@
     // --- EXTRAÇÃO DE FORMULÁRIO, RAMAL E US ---
 
     function extractConclusionFormIds(orderJson) {
-        const priorityIds = [];
-        const fallbackIds = [];
+        const tier1 = []; // historicItems -> CONCLUÍDA / FECHAMENTO
+        const tier2 = []; // tasks -> formUserId de Fechamento / Conclusão / Inspeção
+        const tier3 = []; // demais tasks (exceto APR / Análise de Riscos) e demais historicItems
 
-        // 1. Prioridade máxima: lê historicItems do mais recente para o mais antigo buscando "CONCLUÍDA"
+        // 1. historicItems (do mais recente para o mais antigo)
         if (Array.isArray(orderJson?.historicItems)) {
             for (const h of orderJson.historicItems) {
                 const fId = h?.formId || h?.formInstanceId;
                 if (!fId || !/^\d{5,12}$/.test(String(fId))) continue;
                 const title = normalizeText(h?.title || '');
-                if (title.includes('conclu')) {
-                    priorityIds.push(String(fId));
+                if (title.includes('conclu') || title.includes('fechamento')) {
+                    tier1.push(String(fId));
                 } else if (!title.includes('execucao') && !title.includes('cancel')) {
-                    fallbackIds.push(String(fId));
+                    tier3.push(String(fId));
                 }
             }
         }
 
-        if (priorityIds.length) return [...new Set(priorityIds)];
-
-        // 2. Fallback geral: varre o objeto caso o formulário esteja em outra estrutura
-        const stack = [orderJson];
-        let visited = 0;
-
-        while (stack.length && visited < 5000) {
-            const node = stack.pop();
-            visited++;
-            if (!node || typeof node !== 'object') continue;
-
-            if (Array.isArray(node)) {
-                for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
-                continue;
-            }
-
-            const fId = node.formId || node.formInstanceId || (node.idCatalog && node.id ? node.id : null);
-            const fName = normalizeText(node.name || node.formName || node.description || node.title || '');
-            if (fId && /^\d{5,12}$/.test(String(fId))) {
-                if (fName.includes('conclu')) priorityIds.push(String(fId));
-                else fallbackIds.push(String(fId));
-            }
-
-            for (const key in node) {
-                const val = node[key];
-                if (/form/i.test(key) && Array.isArray(val)) {
-                    val.forEach(f => {
-                        const id = f?.formId || f?.formInstanceId || f?.id;
-                        const nm = normalizeText(f?.name || f?.formName || f?.description || '');
-                        if (id && /^\d{5,12}$/.test(String(id))) {
-                            if (nm.includes('conclu')) priorityIds.push(String(id));
-                            else fallbackIds.push(String(id));
-                        }
-                    });
+        // 2. tasks (ex.: NSSM / Inspeção BT salva o formulário de fechamento em tasks[].formUserId)
+        if (Array.isArray(orderJson?.tasks)) {
+            for (const t of orderJson.tasks) {
+                const fId = t?.formUserId || t?.formId || t?.formInstanceId;
+                if (!fId || !/^\d{5,12}$/.test(String(fId))) continue;
+                const tName = normalizeText(t?.name || t?.description || '');
+                if (tName.includes('controle de riscos') || tName.includes('analise de risco') || tName === 'apr') {
+                    continue; // Pula formulário de APR (não contém códigos de fechamento)
                 }
-                if (val && typeof val === 'object') stack.push(val);
+                if (tName.includes('fechamento') || tName.includes('conclu') || tName.includes('inspec')) {
+                    tier2.push(String(fId));
+                } else {
+                    tier3.push(String(fId));
+                }
             }
         }
 
-        const uniquePriority = [...new Set(priorityIds)];
-        if (uniquePriority.length) return uniquePriority;
-        return [...new Set(fallbackIds)].slice(0, 3);
+        // 3. Fallback geral caso esteja em outra estrutura do JSON
+        if (!tier1.length && !tier2.length && !tier3.length) {
+            const stack = [orderJson];
+            let visited = 0;
+
+            while (stack.length && visited < 5000) {
+                const node = stack.pop();
+                visited++;
+                if (!node || typeof node !== 'object') continue;
+
+                if (Array.isArray(node)) {
+                    for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+                    continue;
+                }
+
+                const fId = node.formId || node.formInstanceId || node.formUserId || (node.idCatalog && node.id ? node.id : null);
+                const fName = normalizeText(node.name || node.formName || node.description || node.title || '');
+                if (fId && /^\d{5,12}$/.test(String(fId)) && !fName.includes('controle de riscos')) {
+                    if (fName.includes('conclu') || fName.includes('fechamento')) tier1.push(String(fId));
+                    else tier3.push(String(fId));
+                }
+
+                for (const key in node) {
+                    const val = node[key];
+                    if (val && typeof val === 'object') stack.push(val);
+                }
+            }
+        }
+
+        // Retorna em ordem de prioridade (sem duplicatas), limitado a 5 candidatos
+        return [...new Set([...tier1, ...tier2, ...tier3])].slice(0, 5);
     }
 
     function parseRamalFromForm(formJson) {
@@ -1194,7 +1201,7 @@
 
                         items.forEach(sub => {
                             if (sub.name === 'MATERIAL_UTILIZADO') matName = String(sub.displayValue || '').trim();
-                            if (sub.name === 'QUANTIDADE' || sub.name === 'QTD_MATERIAL') {
+                            if (sub.name === 'QUANTIDADE' || sub.name === 'QTD_MATERIAL' || sub.name === 'QUANT_MATERIAL') {
                                 qty = parseFloat(sub.displayValue || (Array.isArray(sub.value) ? sub.value[0] : 0)) || 0;
                             }
                         });
@@ -1314,6 +1321,9 @@
                     combined.totalMeters += parsed.totalMeters;
                     combined.croquiMeters = Math.max(combined.croquiMeters, parsed.croquiMeters);
                 }
+
+                // Curto-circuito: assim que encontrar o formulário com códigos de fechamento, não gasta requisições extras
+                if (combined.allCodes.length > 0) break;
             }
 
             // Se algum formulário falhou (HTTP != 200 / rede) e não conseguimos códigos,
