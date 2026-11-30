@@ -2,7 +2,7 @@
 // @name         Digiteam - Monitor de Tags, Ramal & Produção US
 // @namespace    marco.guedes.e259671
 // @author       Marco Guedes
-// @version      4.1.2
+// @version      4.2.3
 // @description  Cache local diário + Google Sheets + cálculo de US em tempo real (CSI/COD multiplicador, Rural, Moto, Hora de Execução) + correção inteligente de Ramal + varredura 1 min + filtro de equipes + 6 meses
 // @match        *://*.digiteam.com.br/views/demand/order-dispatch*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
@@ -13,6 +13,8 @@
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
 // ==/UserScript==
+
+
 
 (function () {
     'use strict';
@@ -36,8 +38,21 @@
         '250', '251', '809', '815', '936', '1026', '1027', '1028', '1029', '1079'
     ]);
     const RAMAL_OUTLIER_LIMIT = 40; // Alerta visual para ramais acima de 40m
-    const HOURLY_US_CODES = new Set(['1.62', '1.73', '5.64']); // Pagam por hora de execução
-    const DEFAULT_HOURLY_US_RATE = 0.1097; // US/hora base (CSI)
+
+    // Tabela 11 (Nota 10) + Tabela 14 — Códigos pagos por Homem-Hora (sem acréscimo Rural nem COD)
+    const HOURLY_US_CODES = new Set(['1.62', '1.73', '5.63', '5.64']);
+    const HOURLY_RATE_CAMINHONETE_2E = 0.1097;
+    const HOURLY_RATE_CAMINHONETE_1E = 0.0922;
+    const HOURLY_RATE_MOTO_1E = 0.0366;
+
+    // Tabela 12 (Notas 2 e 3) — Códigos que transpõem o pagamento do RC fixo para a Tabela 11
+    const TRANSPOSITION_CODES = new Set([
+        '1.62', '1.73', '2.01', '2.05', '2.06', '3.01', '3.05', '3.06',
+        '4.01', '4.05', '4.06', '5.01', '5.62', '5.63', '5.64', '5.70',
+        '7.70', '8.74', '8.75', '8.81', '8.82', '8.83', '8.84', '8.85',
+        '8.88', '8.8D', '8.93', '8.A1', '8.A2', '8.A3', '8.A4', '8.A5',
+        '9.82', 'G.02', 'T.10'
+    ]);
 
     const TAGS_CONFIG = {
         falha: {
@@ -99,6 +114,50 @@
         return /^\d+$/.test(clean) ? `Equipe ${clean}` : clean;
     }
 
+    // Extrai a sigla da regional (SJ, LF, BC, etc.) a partir do grupo pai do Gantt ou do nome da equipe
+    function extractRegionalLabel(parentName, teamFullName = '') {
+        const pNorm = normalizeText(parentName || '').toUpperCase();
+        const tNorm = normalizeText(teamFullName || '').toUpperCase();
+
+        const matchKnown = (txt) => {
+            if (!txt) return '';
+            if (/\bSJ\b|SAO\s*JOAO/.test(txt)) return 'SJ';
+            if (/\bLF\b|LAFAIETE|CONSELHEIRO/.test(txt)) return 'LF';
+            if (/\bBC\b|BARBACENA/.test(txt)) return 'BC';
+            if (/\bJF\b|JUIZ\s*DE\s*FORA/.test(txt)) return 'JF';
+            if (/\bLV\b|LAVRAS/.test(txt)) return 'LV';
+            return '';
+        };
+
+        const fromParent = matchKnown(pNorm);
+        if (fromParent) return fromParent;
+
+        // Tenta extrair sigla curta (2-4 letras) de caminhos como "MALHA MANTIQUEIRA / SJ / ..."
+        if (parentName) {
+            const parts = String(parentName).split(/[\/\-|]/).map(s => s.trim()).filter(Boolean);
+            for (const part of parts) {
+                if (/^[A-Z]{2,4}$/.test(part) && part !== 'REAL' && part !== 'CEMIG') {
+                    return part;
+                }
+            }
+        }
+
+        const fromTeam = matchKnown(tNorm);
+        if (fromTeam) return fromTeam;
+
+        // Fallback pelo código de base/município (11xx/14xx = SJ, 12xx = LF, 13xx = BC)
+        const baseMatch = `${parentName || ''} ${teamFullName || ''}`.match(/\b(1[1-4]\d{2})\b/);
+        if (baseMatch) {
+            const prefix = baseMatch[1].slice(0, 2);
+            if (prefix === '11' || prefix === '14') return 'SJ';
+            if (prefix === '12') return 'LF';
+            if (prefix === '13') return 'BC';
+        }
+
+        const cleanParent = String(parentName || '').replace(/MALHA\s+MANTIQUEIRA\s*\/?\s*/i, '').trim();
+        return cleanParent || 'OUTROS';
+    }
+
     const TODAY = getTodayKey();
     const CACHE_PREFIX = 'dt_local_cache_';
     const TODAY_CACHE_KEY = `${CACHE_PREFIX}${TODAY}`;
@@ -145,7 +204,6 @@
     function needsOrderFetch(osNum) {
         const c = ramalCache.get(osNum);
         if (!c || !c.setor) return true;
-        // Auto-cura: se está em cache mas sem códigos, recheca até MAX_EMPTY_CODE_RETRIES vezes
         if (!Array.isArray(c.allCodes) || c.allCodes.length === 0) {
             const tries = emptyCodeRetries.get(osNum) || 0;
             if (tries < MAX_EMPTY_CODE_RETRIES) return true;
@@ -153,7 +211,7 @@
         return false;
     }
 
-    // --- MOTOR DE CÁLCULO DE US ---
+    // --- MOTOR DE CÁLCULO DE US (100% CONTRATO CEMIG) ---
 
     function normalizeClosingCode(raw) {
         let s = String(raw || '').trim().toUpperCase().replace(',', '.');
@@ -168,7 +226,6 @@
         const items = orderJson?.historicItems;
         if (!Array.isArray(items) || !items.length) return 0;
 
-        // Ordena do mais antigo para o mais recente
         const sorted = items
             .filter(h => h && h.createdOn)
             .map(h => ({
@@ -181,7 +238,6 @@
 
         if (!sorted.length) return 0;
 
-        // Foca no workflow da conclusão mais recente (evita somar tentativas antigas canceladas)
         let lastConclIdx = -1;
         for (let i = sorted.length - 1; i >= 0; i--) {
             if (sorted[i].title.includes('conclu')) {
@@ -196,7 +252,6 @@
             ? sorted.filter((h, idx) => idx <= lastConclIdx && h.wf === targetWf)
             : sorted.slice(0, lastConclIdx + 1);
 
-        // 1. Soma todos os intervalos de "EM EXECUÇÃO" até o próximo status (ex.: PAUSADA ou CONCLUÍDA)
         let totalMs = 0;
         let execStartTs = null;
         for (const ev of wfItems) {
@@ -208,7 +263,6 @@
             }
         }
 
-        // 2. Fallback: se a OS foi direto de "ACIONADA" para "CONCLUÍDA" sem "EM EXECUÇÃO"
         if (totalMs === 0) {
             const conclTs = wfItems[wfItems.length - 1].ts;
             for (let i = wfItems.length - 2; i >= 0; i--) {
@@ -226,35 +280,75 @@
     function resolveCodMultiplier(row, isCod) {
         if (!isCod) return 1;
         if (row && row.multCod !== undefined && row.multCod !== null) return Number(row.multCod) || 1;
-        // Fallback para cache local antigo que ainda tinha "cod" absoluto antes da 1ª sync
         if (row && row.csi > 0 && row.cod > 0) return row.cod / row.csi;
         return 1.2;
     }
 
-    function calculateOrderUS({ tipo, setor, area, eletricistas, produtiva, allCodes, execHours }) {
-        if (produtiva === false) return { us: 0, usRule: 'IMPRODUTIVA' };
+    // Taxa da Tabela 14 para serviços em Homem-Hora (sem acréscimo Rural nem COD)
+    function getHourlyRate(eletricistas, equipeNome, codeRow) {
+        const nElec = Number(eletricistas) || 2;
+        if (nElec === 1) {
+            const nomeNorm = normalizeText(equipeNome || '');
+            if (nomeNorm.includes('moto')) return HOURLY_RATE_MOTO_1E;
+            return HOURLY_RATE_CAMINHONETE_1E;
+        }
+        return (codeRow && codeRow.csi > 0) ? codeRow.csi : HOURLY_RATE_CAMINHONETE_2E;
+    }
 
+    function sumCodesTable11(codesList, isCod, isRural, isMoto) {
+        let total = 0;
+        codesList.forEach(c => {
+            const codeKey = normalizeClosingCode(c.code);
+            const row = usTables.codes?.[codeKey];
+            if (!row || !row.csi) return;
+            const mCod = resolveCodMultiplier(row, isCod);
+            const mRural = isRural ? (row.multRural !== undefined ? row.multRural : 1.2) : 1;
+            const mMoto = isMoto ? (row.multMoto !== undefined ? row.multMoto : 0.7) : 1;
+            const amount = Number(c.amount) || 1;
+            total += row.csi * amount * mCod * mRural * mMoto;
+        });
+        return Number(total.toFixed(4));
+    }
+
+    function calculateOrderUS({ tipo, setor, area, eletricistas, produtiva, allCodes, execHours, equipeNome }) {
         const cleanTipo = String(tipo || '').trim().toUpperCase();
         const isCod = String(setor || '').toUpperCase() === 'COD';
         const isRural = String(area || '').toUpperCase() === 'R';
         const isMoto = Number(eletricistas) === 1;
         const hours = Number(execHours) || 0;
+        const codesArr = Array.isArray(allCodes) ? allCodes : [];
 
-        // 1. Verifica se a OS possui código pago por HORA DE EXECUÇÃO (1.62, 1.73, 5.64)
-        const hasHourlyCode = Array.isArray(allCodes) && allCodes.some(c => HOURLY_US_CODES.has(normalizeClosingCode(c.code)));
+        // 0. OS improdutiva sem códigos de fechamento (ex: fechada direto no GDIS): 0,00 US
+        if (produtiva === false && codesArr.length === 0) {
+            return { us: 0, usRule: 'IMPRODUTIVA' };
+        }
+
+        // 1. Transferência de Dispositivo (código 0.06) sobrescreve o valor FIXO do RC
+        const hasTransfCode = codesArr.some(c => normalizeClosingCode(c.code) === '0.06');
+        if (hasTransfCode) {
+            const row = usTables.codes?.['0.06'];
+            if (!row || !row.csi) return { us: 0, usRule: 'TRANSF_DISP' };
+            const mCod = resolveCodMultiplier(row, isCod);
+            const mRural = isRural ? (row.multRural !== undefined ? row.multRural : 1.2) : 1;
+            const mMoto = isMoto ? (row.multMoto !== undefined ? row.multMoto : 0.7) : 1;
+            return { us: Number((row.csi * mCod * mRural * mMoto).toFixed(4)), usRule: 'TRANSF_DISP' };
+        }
+
+        // 2. Códigos pagos por HOMEM-HORA (1.62, 1.73, 5.63, 5.64) — Tabela 11 Nota 10 + Tabela 12 Nota 4 + Tabela 14
+        // Não incide acréscimo de 20% Rural nem multiplicador COD sobre a parcela de horas.
+        const hasHourlyCode = codesArr.some(c => HOURLY_US_CODES.has(normalizeClosingCode(c.code)));
         if (hasHourlyCode) {
             let totalHora = 0;
-            allCodes.forEach(c => {
+            codesArr.forEach(c => {
                 const codeKey = normalizeClosingCode(c.code);
                 const row = usTables.codes?.[codeKey];
-                const mCod = resolveCodMultiplier(row, isCod);
-                const mRural = isRural ? (row && row.multRural !== undefined ? row.multRural : 1.2) : 1;
-                const mMoto = isMoto ? (row && row.multMoto !== undefined ? row.multMoto : 0.7) : 1;
-
                 if (HOURLY_US_CODES.has(codeKey)) {
-                    const rate = (row && row.csi > 0) ? row.csi : DEFAULT_HOURLY_US_RATE;
-                    totalHora += rate * hours * mCod * mRural * mMoto;
+                    const rate = getHourlyRate(eletricistas, equipeNome, row);
+                    totalHora += rate * hours;
                 } else if (row && row.csi > 0) {
+                    const mCod = resolveCodMultiplier(row, isCod);
+                    const mRural = isRural ? (row.multRural !== undefined ? row.multRural : 1.2) : 1;
+                    const mMoto = isMoto ? (row.multMoto !== undefined ? row.multMoto : 0.7) : 1;
                     const amount = Number(c.amount) || 1;
                     totalHora += row.csi * amount * mCod * mRural * mMoto;
                 }
@@ -262,45 +356,63 @@
             return { us: Number(totalHora.toFixed(4)), usRule: 'HORA' };
         }
 
-        // 2. Verifica se o tipo da OS tem valor FIXO (ex.: RC01..RC99)
+        // 3. Serviços da Tabela 12 (RCs pagos por atendimento) + Regra de Transposição (Notas 2 e 3)
         const srv = usTables.services?.[cleanTipo];
         if (srv && srv.csi > 0) {
+            if (codesArr.length > 0) {
+                // Separa códigos que possuem valor > 0 na Tabela 11 vs códigos zerados da lista de transposição
+                const paidCodes = [];
+                const zeroTranspCodes = [];
+                codesArr.forEach(c => {
+                    const ck = normalizeClosingCode(c.code);
+                    const row = usTables.codes?.[ck];
+                    const csiVal = row ? Number(row.csi) || 0 : 0;
+                    if (csiVal > 0) {
+                        paidCodes.push(c);
+                    } else if (TRANSPOSITION_CODES.has(ck)) {
+                        zeroTranspCodes.push(c);
+                    }
+                });
+
+                // Nota 2 e 3: finalizado com apenas 1 código (ou combinado apenas com códigos de valor 0)
+                // pertencente à lista de transposição -> descarta o fixo da Tabela 12 e paga pela Tabela 11
+                const singlePaidIsTransp =
+                    paidCodes.length === 1 &&
+                    TRANSPOSITION_CODES.has(normalizeClosingCode(paidCodes[0].code));
+                const onlyZeroTransp = paidCodes.length === 0 && zeroTranspCodes.length > 0;
+
+                if (singlePaidIsTransp || onlyZeroTransp) {
+                    const usTransp = sumCodesTable11(paidCodes, isCod, isRural, isMoto);
+                    return { us: usTransp, usRule: 'TRANSPOSICAO' };
+                }
+            }
+
+            // Mantém o valor fixo por atendimento (Tabela 12)
             const mCod = resolveCodMultiplier(srv, isCod);
             const mRural = isRural ? (srv.multRural !== undefined ? srv.multRural : 1.2) : 1;
             const mMoto = isMoto ? (srv.multMoto !== undefined ? srv.multMoto : 0.7) : 1;
             return { us: Number((srv.csi * mCod * mRural * mMoto).toFixed(4)), usRule: 'FIXO' };
         }
 
-        // 3. Caso contrário, soma os códigos de fechamento lançados
-        let total = 0;
-        if (Array.isArray(allCodes)) {
-            allCodes.forEach(c => {
-                const codeKey = normalizeClosingCode(c.code);
-                const row = usTables.codes?.[codeKey];
-                if (!row || !row.csi) return;
-                const mCod = resolveCodMultiplier(row, isCod);
-                const mRural = isRural ? (row.multRural !== undefined ? row.multRural : 1.2) : 1;
-                const mMoto = isMoto ? (row.multMoto !== undefined ? row.multMoto : 0.7) : 1;
-                const amount = Number(c.amount) || 1;
-                total += row.csi * amount * mCod * mRural * mMoto;
-            });
-        }
-        return { us: Number(total.toFixed(4)), usRule: 'SOMA' };
+        // 4. Demais serviços (Tabela 11 — SOMA dos códigos, inclusive improdutivos remunerados como 8.81, 8.82, 8.88)
+        const total = sumCodesTable11(codesArr, isCod, isRural, isMoto);
+        return { us: total, usRule: produtiva === false ? 'IMPROD_TAB11' : 'SOMA' };
     }
 
     function getOrderUS(item, info) {
         if (!info) return 0;
-        if (item.produtiva === false || info.produtiva === false) return 0;
         const tipo = orderTypeCache.get(item.os) || item.tipo || '';
+        const isProd = item.produtiva !== false && info.produtiva !== false;
         if (info.setor && (Object.keys(usTables.services || {}).length || Object.keys(usTables.codes || {}).length)) {
             return calculateOrderUS({
                 tipo,
                 setor: info.setor,
                 area: info.area,
                 eletricistas: info.eletricistas || item.eletricistas || 2,
-                produtiva: item.produtiva !== false && info.produtiva !== false,
+                produtiva: isProd,
                 allCodes: info.allCodes || [],
-                execHours: info.execHours || 0
+                execHours: info.execHours || 0,
+                equipeNome: item.equipeNome || ''
             }).us;
         }
         return Number(info.us) || 0;
@@ -325,25 +437,21 @@
         let source = 'none';
 
         if (matMeters <= 1 && croquiMeters > 1) {
-            // Cenário 1: eletricista não lançou material ou deixou o padrão "1" -> usa Croqui
             effectiveMeters = croquiMeters;
             source = matMeters === 1 ? 'croqui_fix' : 'croqui';
             if (matMeters === 1) {
                 warnings.push('Mat: 1m → usado Croqui');
             }
         } else if (matMeters > 1 && croquiMeters <= 1) {
-            // Cenário 2: material preenchido corretamente e croqui vazio/1
             effectiveMeters = matMeters;
             source = 'material';
         } else if (matMeters > 1 && croquiMeters > 1) {
-            // Cenário 3: ambos preenchidos -> prioriza Material e avisa se houver divergência
             effectiveMeters = matMeters;
             source = 'material';
             if (matMeters !== croquiMeters) {
                 warnings.push(`Divergência: Croqui ${croquiMeters}m`);
             }
         } else {
-            // Fallback (ambos <= 1)
             effectiveMeters = matMeters > 0 ? matMeters : (codes.length ? croquiMeters : 0);
             source = matMeters > 0 ? 'material' : (croquiMeters > 0 ? 'croqui' : 'none');
         }
@@ -512,7 +620,6 @@
                                 const cur = ramalCache.get(os);
                                 const curHasCodes = cur && Array.isArray(cur.allCodes) && cur.allCodes.length > 0;
                                 const newHasCodes = Array.isArray(info.allCodes) && info.allCodes.length > 0;
-                                // Só aceita da nuvem se não temos localmente OU se a nuvem tem dados mais completos
                                 if (!cur || (!cur.setor && info.setor) || (!curHasCodes && newHasCodes)) {
                                     ramalCache.set(os, info);
                                 }
@@ -609,6 +716,8 @@
     let initialBgScanScheduled = false;
     let autoDateAttempted = false;
     let autoDateRunning = false;
+    let autoRefreshAttempted = false;
+    let autoRefreshRunning = false;
 
     // Fetch seguro com 1 retry imediato (1s de pausa) para falhas temporárias
     async function fetchJsonWithRetry(url) {
@@ -624,7 +733,6 @@
                     const data = await res.json();
                     return { ok: true, status: res.status, data };
                 }
-                // Falha HTTP (ex.: 500, 502, 503, 401): tenta 1x de novo após 1s
                 if (attempt < 2) {
                     await sleep(1000);
                     continue;
@@ -812,20 +920,109 @@
         }
     }
 
+    // --- AUTO-ATUALIZAÇÃO DO GANTT PARA "1 MIN" ---
+
+    function findAutoRefreshSelect() {
+        const isRefreshLabel = (txt) => {
+            const norm = normalizeText(txt);
+            return norm.includes('nao atualizar') || /^\d+\s*(min|seg)/.test(norm);
+        };
+
+        // 1. Checa primeiro o ID informado (#pn_id_155) ou o container pai dele
+        const byId = document.getElementById('pn_id_155');
+        if (byId) {
+            const container = byId.closest('p-select, p-dropdown, .p-select, .p-dropdown') || byId;
+            const rect = container.getBoundingClientRect();
+            const labelEl = container.querySelector('.p-select-label, .p-dropdown-label, [role="combobox"]');
+            const txt = (labelEl?.textContent || container.textContent || '').trim();
+            if (rect.width > 0 && rect.height > 0 && isRefreshLabel(txt)) {
+                return container;
+            }
+        }
+
+        // 2. Busca resiliente por qualquer seletor PrimeNG (p-select, p-dropdown ou combobox)
+        const candidates = document.querySelectorAll('p-select, p-dropdown, .p-select, .p-dropdown, [role="combobox"]');
+        for (const el of candidates) {
+            const container = el.closest('p-select, p-dropdown, .p-select, .p-dropdown') || el;
+            const rect = container.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const labelEl = container.querySelector('.p-select-label, .p-dropdown-label') || el;
+            const txt = (labelEl?.textContent || '').trim();
+            if (isRefreshLabel(txt)) return container;
+        }
+        return null;
+    }
+
+    async function applyAutoRefresh1Min(force = false) {
+        if (autoRefreshRunning || autoDateRunning) return false;
+        if (!force && autoRefreshAttempted) return false;
+
+        const refreshSelect = findAutoRefreshSelect();
+        if (!refreshSelect) return false;
+
+        autoRefreshRunning = true;
+        try {
+            const labelEl = refreshSelect.querySelector('.p-select-label, .p-dropdown-label, [role="combobox"]') || refreshSelect;
+            const currentLabel = normalizeText(labelEl.textContent || '');
+            if (/\b1\s*min/.test(currentLabel)) {
+                autoRefreshAttempted = true;
+                return true;
+            }
+
+            const trigger =
+                refreshSelect.querySelector('.p-select-dropdown, .p-dropdown-trigger, [role="combobox"]') ||
+                refreshSelect;
+            trigger.click();
+
+            const opt1Min = await waitForElement(() => {
+                const opts = document.querySelectorAll('li.p-select-option, li.p-dropdown-item, [role="option"]');
+                return Array.from(opts).find(o => {
+                    const t = normalizeText(o.textContent || '');
+                    return /^1\s*min/.test(t) || /\b1\s*min/.test(t);
+                });
+            }, 1500);
+
+            if (!opt1Min) {
+                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                return false;
+            }
+
+            opt1Min.click();
+            await sleep(150);
+            autoRefreshAttempted = true;
+            return true;
+        } catch (_) {
+            return false;
+        } finally {
+            autoRefreshRunning = false;
+        }
+    }
+
     // --- PROCESSAMENTO DIRETO DO JSON DO TIMELINE ---
 
     function processTimelineJSON(json) {
         if (!json || !Array.isArray(json.groups) || !Array.isArray(json.items)) return;
 
+        const teamToParentName = new Map();
+        json.groups.forEach(g => {
+            if (g.treeLevel !== 2 && Array.isArray(g.nestedGroups)) {
+                const pName = g.name || g.content || g.data?.name || '';
+                g.nestedGroups.forEach(childId => teamToParentName.set(String(childId), pName));
+            }
+        });
+
         const groupMap = new Map();
         const groupFullNameMap = new Map();
+        const groupRegionalMap = new Map();
         const groupElecMap = new Map();
         json.groups.forEach(g => {
             if (g.treeLevel === 2 && g.id) {
                 const gid = String(g.id);
                 const fullName = g.name || g.data?.name || 'Equipe desconhecida';
+                const parentName = teamToParentName.get(gid) || '';
                 groupFullNameMap.set(gid, fullName);
                 groupMap.set(gid, extractTeamNumber(g.data?.vehicleNumber, fullName));
+                groupRegionalMap.set(gid, extractRegionalLabel(parentName, fullName));
                 const isSingle = g.data?.cssClass === 'iconmoon-agent_on';
                 groupElecMap.set(gid, isSingle ? 1 : 2);
             }
@@ -841,26 +1038,27 @@
             const gid = String(item.group);
             const equipe = groupMap.get(gid) || 'Equipe desconhecida';
             const equipeNome = groupFullNameMap.get(gid) || equipe;
+            const regional = groupRegionalMap.get(gid) || 'OUTROS';
             const eletricistas = groupElecMap.get(gid) || 2;
             const status = STATUS_MAP[item.className] || 'Outro';
             const tipo = orderTypeCache.get(osNum) || '';
             const produtiva = item.productivity !== 'UNPRODUCTIVE';
 
             if (item.className === 'order-finalized') {
-                finalizadas.push({ os: osNum, tipo, equipe, equipeNome, eletricistas, produtiva });
+                finalizadas.push({ os: osNum, tipo, equipe, equipeNome, regional, eletricistas, produtiva });
             }
 
             if (item.orderSubStatus === 'NOT_DELIVERED' || item.orderSubStatus === 'FAILED' || item.orderSubStatus === 'ERROR') {
-                resultado.falha.push({ os: osNum, tipo, equipe, equipeNome, status, tag: 'falha' });
+                resultado.falha.push({ os: osNum, tipo, equipe, equipeNome, regional, status, tag: 'falha' });
             }
 
             if (item.allocatedByAutomaticDispatchJob === true) {
-                resultado.autodespacho.push({ os: osNum, tipo, equipe, equipeNome, status, tag: 'autodespacho' });
+                resultado.autodespacho.push({ os: osNum, tipo, equipe, equipeNome, regional, status, tag: 'autodespacho' });
             }
 
             if (!produtiva) {
                 const reason = item.productivityReason ? ` (${item.productivityReason.trim()})` : '';
-                resultado.reprovada.push({ os: osNum, tipo, equipe, equipeNome, status: `${status}${reason}`, tag: 'reprovada' });
+                resultado.reprovada.push({ os: osNum, tipo, equipe, equipeNome, regional, status: `${status}${reason}`, tag: 'reprovada' });
             }
         });
 
@@ -1080,12 +1278,31 @@
 
     // --- EXTRAÇÃO DE FORMULÁRIO, RAMAL E US ---
 
+    // Identifica OS finalizada por "TRANSF. DISPOSITIVO" (sem evento CONCLUÍDA no workflow atual)
+    function isTransferenciaDispositivo(orderJson) {
+        const items = orderJson?.historicItems;
+        if (!Array.isArray(items) || !items.length) return false;
+
+        const currentWf = orderJson.workflowId || items[0]?.workflowId || '';
+        const relevant = currentWf
+            ? items.filter(h => !h?.workflowId || h.workflowId === currentWf)
+            : items;
+
+        let hasTransf = false;
+        let hasConcluida = false;
+        for (const h of relevant) {
+            const title = normalizeText(h?.title || '');
+            if (title.includes('transf') && title.includes('dispositivo')) hasTransf = true;
+            if (title.includes('conclu')) hasConcluida = true;
+        }
+        return hasTransf && !hasConcluida;
+    }
+
     function extractConclusionFormIds(orderJson) {
         const tier1 = []; // historicItems -> CONCLUÍDA / FECHAMENTO
         const tier2 = []; // tasks -> formUserId de Fechamento / Conclusão / Inspeção
         const tier3 = []; // demais tasks (exceto APR / Análise de Riscos) e demais historicItems
 
-        // 1. historicItems (do mais recente para o mais antigo)
         if (Array.isArray(orderJson?.historicItems)) {
             for (const h of orderJson.historicItems) {
                 const fId = h?.formId || h?.formInstanceId;
@@ -1099,14 +1316,13 @@
             }
         }
 
-        // 2. tasks (ex.: NSSM / Inspeção BT salva o formulário de fechamento em tasks[].formUserId)
         if (Array.isArray(orderJson?.tasks)) {
             for (const t of orderJson.tasks) {
                 const fId = t?.formUserId || t?.formId || t?.formInstanceId;
                 if (!fId || !/^\d{5,12}$/.test(String(fId))) continue;
                 const tName = normalizeText(t?.name || t?.description || '');
                 if (tName.includes('controle de riscos') || tName.includes('analise de risco') || tName === 'apr') {
-                    continue; // Pula formulário de APR (não contém códigos de fechamento)
+                    continue;
                 }
                 if (tName.includes('fechamento') || tName.includes('conclu') || tName.includes('inspec')) {
                     tier2.push(String(fId));
@@ -1116,7 +1332,6 @@
             }
         }
 
-        // 3. Fallback geral caso esteja em outra estrutura do JSON
         if (!tier1.length && !tier2.length && !tier3.length) {
             const stack = [orderJson];
             let visited = 0;
@@ -1145,7 +1360,6 @@
             }
         }
 
-        // Retorna em ordem de prioridade (sem duplicatas), limitado a 5 candidatos
         return [...new Set([...tier1, ...tier2, ...tier3])].slice(0, 5);
     }
 
@@ -1280,12 +1494,13 @@
             const produtiva = itemMeta.produtiva !== false;
             const tipo = orderTypeCache.get(osNum) || orderJson.orderType?.code || itemMeta.tipo || '';
             const execHours = extractExecutionHours(orderJson);
+            const isTransfDisp = isTransferenciaDispositivo(orderJson);
 
-            const formIds = extractConclusionFormIds(orderJson);
+            const formIds = isTransfDisp ? [] : extractConclusionFormIds(orderJson);
             let combined = {
                 hasRamal: false,
                 codes: [],
-                allCodes: [],
+                allCodes: isTransfDisp ? [{ code: '0.06', amount: 1 }] : [],
                 materials: [],
                 allMaterials: [],
                 totalMeters: 0,
@@ -1322,12 +1537,9 @@
                     combined.croquiMeters = Math.max(combined.croquiMeters, parsed.croquiMeters);
                 }
 
-                // Curto-circuito: assim que encontrar o formulário com códigos de fechamento, não gasta requisições extras
                 if (combined.allCodes.length > 0) break;
             }
 
-            // Se algum formulário falhou (HTTP != 200 / rede) e não conseguimos códigos,
-            // NÃO envenena o cache nem a planilha — fica pendente para o próximo ciclo de 1 min!
             if (rateLimited || (anyFormFailed && combined.allCodes.length === 0)) {
                 console.warn(`[Digiteam US] Formulário da OS ${osNum} falhou (HTTP ${lastFormErrStatus}). Mantida na fila para o próximo ciclo.`);
                 return null;
@@ -1355,7 +1567,8 @@
                 eletricistas: combined.eletricistas,
                 produtiva: combined.produtiva,
                 allCodes: combined.allCodes,
-                execHours: combined.execHours
+                execHours: combined.execHours,
+                equipeNome: itemMeta.equipeNome || orderJson.workUnit?.name || ''
             });
             combined.us = calc.us;
             combined.usRule = calc.usRule;
@@ -1682,6 +1895,7 @@
                     <div class="dt-modal-body" id="dt-tags-body"></div>
                     <div class="dt-modal-footer" id="dt-tags-footer" style="display: none;">
                         <input id="dt-batch-input" type="text" readonly title="Clique para selecionar tudo" />
+                        <button class="dt-action-btn secondary" id="dt-batch-copy-grouped" title="Copiar agrupado por Regional e Equipe"><i class="pi pi-users"></i> Copiar p/ Equipe</button>
                         <button class="dt-action-btn" id="dt-batch-copy"><i class="pi pi-copy"></i> Copiar OSs</button>
                     </div>
                 </div>
@@ -1917,14 +2131,21 @@
 
         const resultado = { falha: [], autodespacho: [], reprovada: [] };
         const finalizadas = [];
+        let currentParentName = '';
 
         groups.forEach((group, idx) => {
             const labelEl = labels[idx];
-            if (!labelEl || !labelEl.classList.contains('vis-group-level-2')) return;
+            if (!labelEl) return;
+            if (labelEl.classList.contains('vis-group-level-1')) {
+                currentParentName = labelEl.textContent.trim();
+                return;
+            }
+            if (!labelEl.classList.contains('vis-group-level-2')) return;
             const teamNameEl = labelEl.querySelector('span[style*="font-weight: bold"]');
             const equipeNome = teamNameEl ? teamNameEl.textContent.trim() : 'Equipe desconhecida';
             const vtrMatch = labelEl.textContent.match(/Vtr\.:\s*(\d{3,6})\b/i);
             const equipe = vtrMatch ? vtrMatch[1] : equipeNome;
+            const regional = extractRegionalLabel(currentParentName, equipeNome);
 
             group.querySelectorAll('.vis-item.vis-range:not(.order-displacement):not(.blank)').forEach(item => {
                 const osSpan = item.querySelector('.vis-item-content span');
@@ -1936,11 +2157,11 @@
                     if (item.classList.contains(cls)) { status = nome; break; }
                 }
                 const tipo = orderTypeCache.get(osNum) || '';
-                if (item.classList.contains('order-finalized')) finalizadas.push({ os: osNum, tipo, equipe, equipeNome, eletricistas: 2, produtiva: true });
+                if (item.classList.contains('order-finalized')) finalizadas.push({ os: osNum, tipo, equipe, equipeNome, regional, eletricistas: 2, produtiva: true });
 
                 for (const [key, cfg] of Object.entries(TAGS_CONFIG)) {
                     if (item.querySelector(`i.${cfg.iconClass}`)) {
-                        resultado[key].push({ os: osNum, tipo, equipe, equipeNome, status, tag: key });
+                        resultado[key].push({ os: osNum, tipo, equipe, equipeNome, regional, status, tag: key });
                     }
                 }
             });
@@ -2152,6 +2373,7 @@
         const bodyEl = document.getElementById('dt-tags-body');
         const footerEl = document.getElementById('dt-tags-footer');
         const batchInput = document.getElementById('dt-batch-input');
+        const copyGroupedBtn = document.getElementById('dt-batch-copy-grouped');
 
         tabsEl.innerHTML = '';
         for (const [key, cfg] of Object.entries(TAGS_CONFIG)) {
@@ -2203,6 +2425,44 @@
             const osUnicas = [...new Set(lista.map(i => i.os))];
             batchInput.value = osUnicas.join(', ');
             footerEl.style.display = 'flex';
+
+            // Monta texto agrupado por Regional -> Equipe
+            const porRegional = new Map();
+            lista.forEach(item => {
+                const reg = item.regional || extractRegionalLabel('', item.equipeNome || item.equipe);
+                if (!porRegional.has(reg)) porRegional.set(reg, new Map());
+                const eqMap = porRegional.get(reg);
+                const eqKey = String(item.equipe || 'Sem equipe').trim();
+                if (!eqMap.has(eqKey)) eqMap.set(eqKey, new Set());
+                eqMap.get(eqKey).add(item.os);
+            });
+
+            const regOrder = ['SJ', 'LF', 'BC'];
+            const regionaisOrdenadas = [...porRegional.entries()].sort((a, b) => {
+                const ia = regOrder.indexOf(a[0]);
+                const ib = regOrder.indexOf(b[0]);
+                if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+                return a[0].localeCompare(b[0]);
+            });
+
+            const groupedBlocks = regionaisOrdenadas.map(([reg, eqMap]) => {
+                const linhasEq = [...eqMap.entries()]
+                    .sort((a, b) => a[0].localeCompare(b[0], 'pt-BR', { numeric: true }))
+                    .map(([eq, osSet]) => {
+                        const eqTag = /^EQ\b/i.test(eq) ? eq : `EQ ${eq}`;
+                        return `- ${eqTag} - ${[...osSet].join(', ')}`;
+                    });
+                return `${reg}:\n\n${linhasEq.join('\n')}`;
+            });
+            const groupedText = groupedBlocks.join('\n\n');
+
+            if (copyGroupedBtn) {
+                copyGroupedBtn.onclick = () => {
+                    navigator.clipboard?.writeText(groupedText);
+                    copyGroupedBtn.innerHTML = `<i class="pi pi-check"></i> Copiado!`;
+                    setTimeout(() => { copyGroupedBtn.innerHTML = `<i class="pi pi-users"></i> Copiar p/ Equipe`; }, 1500);
+                };
+            }
 
             bodyEl.querySelectorAll('.dt-os-link').forEach(el => {
                 el.addEventListener('click', () => {
@@ -2357,12 +2617,23 @@
                 const codigosHtml = hasCodes
                     ? `${codigosText}${isHourly ? ` <span class="dt-code-chip" style="color:#38bdf8;">${formatHours(it.info.execHours)}</span>` : ''}`
                     : `<span class="dt-retry-os-btn" data-os="${it.os}" title="${diagTitle}">-</span>`;
-                const usHtml = it.isProd
-                    ? `<span style="font-weight:700; color:#4ade80;">${formatUS(it.usVal)}</span>`
-                    : `<span style="color:#f87171; font-size:11px;">0,00 (Improd.)</span>`;
 
-                const statusIcon = it.isProd ? '✅' : '❌';
-                const valorTxt = it.isProd ? `*${formatUS(it.usVal)} US*` : `0,00 US _(Improd.)_`;
+                let usHtml = '';
+                let statusIcon = '✅';
+                let valorTxt = `*${formatUS(it.usVal)} US*`;
+
+                if (it.isProd) {
+                    usHtml = `<span style="font-weight:700; color:#4ade80;">${formatUS(it.usVal)}</span>`;
+                } else if (it.usVal > 0) {
+                    usHtml = `<span style="font-weight:700; color:#fbbf24;" title="Improdutiva remunerada conforme Tabela 11">${formatUS(it.usVal)} <small style="font-weight:500;">(Imp.)</small></span>`;
+                    statusIcon = '⚠️';
+                    valorTxt = `*${formatUS(it.usVal)} US* _(Imp.)_`;
+                } else {
+                    usHtml = `<span style="color:#f87171; font-size:11px;">0,00 (Improd.)</span>`;
+                    statusIcon = '❌';
+                    valorTxt = `0,00 US _(Improd.)_`;
+                }
+
                 resumoLinhas.push(`  ${statusIcon} ${labelOs} | ${it.info.setor} • ${areaLabel} • ${eletrLabel} | Cód: ${codigosText}${hoursTag} → ${valorTxt}`);
 
                 return `
@@ -2629,10 +2900,13 @@
 
     function scheduleScan() {
         clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
+        debounceTimer = setTimeout(async () => {
             scanGanttDOM();
-            if (!autoDateAttempted && !autoDateRunning) {
-                applySixMonthDateFilter(false);
+            if (!autoRefreshAttempted && !autoRefreshRunning && !autoDateRunning) {
+                await applyAutoRefresh1Min(false);
+            }
+            if (!autoDateAttempted && !autoDateRunning && !autoRefreshRunning) {
+                await applySixMonthDateFilter(false);
             }
         }, 350);
     }
@@ -2649,6 +2923,17 @@
         });
         observer.observe(document.body, { childList: true, subtree: true });
         scheduleScan();
+
+        // Garante a ativação do "1 min" mesmo que o Gantt termine de montar sem novas mutações
+        let refreshTries = 0;
+        const refreshBootTimer = setInterval(() => {
+            refreshTries++;
+            if (autoRefreshAttempted || refreshTries >= 12) {
+                clearInterval(refreshBootTimer);
+                return;
+            }
+            applyAutoRefresh1Min(false);
+        }, 1500);
 
         // Loop silencioso a cada 1 minuto para varrer novas OSs finalizadas em gotejamento
         clearInterval(bgScanTimer);
