@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Digiteam - Monitor de Tags, Ramal & Produção US
 // @namespace    http://tampermonkey.net/
-// @version      5.1.4
-// @description  Banco normalizado (janela 3 dias) + Contrato Cemig + Concluída/Inconsistência + Edição Manual GDIS + Integração Bidirecional Painel de Bordo ++ (Live_Gantt + Equipes_Do_Dia com startOfJourney + Críticas S.A.D.)
+// @version      5.2.0
+// @description  Banco normalizado (janela 3 dias) + Contrato Cemig + Concluída/Inconsistência + Edição Manual GDIS + Filtro Estrito SJ/LF (organizationIdList 2376/2375) + Integração Bidirecional Painel de Bordo ++
 // @match        *://*.digiteam.com.br/views/demand/order-dispatch*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
 // @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
@@ -17,10 +17,14 @@
     'use strict';
 
     // =========================================================================
-    // CONFIGURAÇÃO DO BANCO UNIFICADO (GOOGLE SHEETS / APPS SCRIPT v5.0)
+    // CONFIGURAÇÃO DO BANCO UNIFICADO (GOOGLE SHEETS / APPS SCRIPT v5.2)
     // =========================================================================
     const CLOUD_API_URL = 'https://script.google.com/macros/s/AKfycbzJZ2wlcpLMwPPsgwZ_enr9bis6QLSmv2dBZVNenXLiNEaRQSvGgyqTr5vfW__wwloW/exec';
     const CLOUD_API_TOKEN = 'REAL_ENERGY_2026';
+
+    // Polos permitidos para leitura de API e gravação na nuvem (bloqueia outros polos da Cemig)
+    const ORG_ID_TO_POLO = { 2376: 'SJ', 2375: 'LF' };
+    const ALLOWED_POLOS = new Set(['SJ', 'LF']);
 
     const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
@@ -99,7 +103,10 @@
         return /^\d+$/.test(clean) ? `Equipe ${clean}` : clean;
     }
 
-    function extractRegionalLabel(parentName, teamFullName = '') {
+    function extractRegionalLabel(parentName, teamFullName = '', orgId = null) {
+        if (orgId !== null && orgId !== undefined && ORG_ID_TO_POLO[Number(orgId)]) {
+            return ORG_ID_TO_POLO[Number(orgId)];
+        }
         const pNorm = normalizeText(parentName || '').toUpperCase();
         const tNorm = normalizeText(teamFullName || '').toUpperCase();
 
@@ -149,8 +156,8 @@
 
     const orderTypeCache = new Map();
     const ramalCache = new Map();
-    const manobraMaeCache = new Map(); // MA_OS -> Numero Manobra Mae (ex: "248343281")
-    const teamJourneyCache = new Map(); // workUnitId -> HH:mm real (startOfJourney)
+    const manobraMaeCache = new Map();
+    const teamJourneyCache = new Map();
     const emptyCodeRetries = new Map();
     let usTables = { services: {}, codes: {} };
     let liveOcorrenciasCache = [];
@@ -626,7 +633,7 @@
     }
 
     // =========================================================================
-    // SINCRONIZAÇÃO COM GOOGLE SHEETS v5.0 (NUVEM)
+    // SINCRONIZAÇÃO COM GOOGLE SHEETS v5.2 (NUVEM)
     // =========================================================================
 
     let cloudStatus = CLOUD_API_URL ? 'Aguardando sync...' : 'Nuvem não configurada';
@@ -693,7 +700,8 @@
     }
 
     function pushRecordsToCloud(records) {
-        if (!isCloudEnabled() || !records.length) return Promise.resolve(true);
+        const filtered = (records || []).filter(r => ALLOWED_POLOS.has(String(r.polo || r.regional || '').toUpperCase()));
+        if (!isCloudEnabled() || !filtered.length) return Promise.resolve(true);
 
         return new Promise((resolve) => {
             GM_xmlhttpRequest({
@@ -703,7 +711,7 @@
                 data: JSON.stringify({
                     token: CLOUD_API_TOKEN,
                     action: 'save_os',
-                    records
+                    records: filtered
                 }),
                 timeout: 20000,
                 onload: (res) => {
@@ -725,27 +733,31 @@
     }
 
     function pushLiveGanttToCloud(force = false) {
-        if (!isCloudEnabled() || (!allGanttOrders.length && !allGanttTeams.length)) return;
+        if (!isCloudEnabled() || !activeTimelinePolos.length) return;
         const now = Date.now();
         if (!force && now - lastLiveGanttPush < 45000) return;
         lastLiveGanttPush = now;
 
-        const items = allGanttOrders.map(it => {
-            const info = ramalCache.get(it.os);
-            const codigosStr = info && Array.isArray(info.allCodes)
-                ? info.allCodes.map(c => c.amount > 1 ? `${c.code}(${c.amount})` : c.code).join(', ')
-                : '';
-            return {
-                os: it.os,
-                manobraMae: manobraMaeCache.get(it.os) || '',
-                tipo: orderTypeCache.get(it.os) || it.tipo || '',
-                equipe: it.equipe,
-                regional: it.regional,
-                status: it.status,
-                produtiva: it.produtiva,
-                codigos: codigosStr
-            };
-        });
+        const items = allGanttOrders
+            .filter(it => ALLOWED_POLOS.has(it.regional))
+            .map(it => {
+                const info = ramalCache.get(it.os);
+                const codigosStr = info && Array.isArray(info.allCodes)
+                    ? info.allCodes.map(c => c.amount > 1 ? `${c.code}(${c.amount})` : c.code).join(', ')
+                    : '';
+                return {
+                    os: it.os,
+                    manobraMae: manobraMaeCache.get(it.os) || '',
+                    tipo: orderTypeCache.get(it.os) || it.tipo || '',
+                    equipe: it.equipe,
+                    regional: it.regional,
+                    status: it.status,
+                    produtiva: it.produtiva,
+                    codigos: codigosStr
+                };
+            });
+
+        const teams = allGanttTeams.filter(t => ALLOWED_POLOS.has(t.polo));
 
         GM_xmlhttpRequest({
             method: 'POST',
@@ -754,17 +766,20 @@
             data: JSON.stringify({
                 token: CLOUD_API_TOKEN,
                 action: 'push_live_gantt',
+                activePolos: activeTimelinePolos,
+                isSubFiltered: timelineIsSubFiltered,
                 items,
-                teams: allGanttTeams
+                teams
             }),
             timeout: 15000,
             onload: (res) => {
                 try {
                     const data = JSON.parse(res.responseText);
                     if (data.ok) {
-                        console.info(`[Digiteam Live] Enviado: ${data.savedLiveGantt || 0} OSs | ${data.savedEquipes || 0} equipes.`);
+                        const polosTxt = (data.activePolos || activeTimelinePolos).join('/');
+                        console.info(`[Digiteam Live] [${polosTxt}${timelineIsSubFiltered ? ' - parcial' : ''}] Enviado: ${data.savedLiveGantt || 0} OSs | ${data.savedEquipes || 0} equipes.`);
                     } else {
-                        lastLiveGanttPush = 0; // Permite retentar no próximo ciclo
+                        lastLiveGanttPush = 0;
                         console.warn('[Digiteam Live] Erro do Apps Script:', data.error);
                     }
                 } catch (_) {
@@ -789,9 +804,11 @@
 
     let hasTimelineJson = false;
     let dadosAtuais = { falha: [], autodespacho: [], reprovada: [] };
-    let finalizadasAtuais = []; // Finalizada, Concluída e Inconsistência
-    let allGanttOrders = [];    // Todas as OSs no Gantt (ponte Live_Gantt + Críticas)
-    let allGanttTeams = [];     // Equipes visíveis no Gantt (ponte Equipes_Do_Dia)
+    let finalizadasAtuais = [];     // Somente SJ e LF (Finalizada, Concluída e Inconsistência)
+    let allGanttOrders = [];        // Somente SJ e LF (ponte Live_Gantt + Críticas)
+    let allGanttTeams = [];         // Somente SJ e LF (ponte Equipes_Do_Dia)
+    let activeTimelinePolos = [];   // Polos selecionados no filtro do Digiteam (ex: ['SJ'], ['LF'], ['SJ','LF'])
+    let timelineIsSubFiltered = false; // true se o usuário filtrou por viatura/equipe específica
     let debounceTimer = null;
     let bgScanRunning = false;
     let bgScanTimer = null;
@@ -1015,20 +1032,18 @@
     }
 
     // =========================================================================
-    // PROCESSAMENTO DIRETO DO JSON DO TIMELINE
+    // PROCESSAMENTO DIRETO DO JSON DO TIMELINE (COM FILTRO ESTRITO SJ / LF)
     // =========================================================================
 
     function parseStartOfJourneyTime(raw) {
         if (!raw) return '';
         const str = String(raw).trim();
-        // Se já vier com timezone explícito (Z ou +HH:MM / -HH:MM), converte para horário local
         if (/(Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
             const dt = new Date(str);
             if (!isNaN(dt.getTime())) {
                 return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
             }
         }
-        // Formato local do Digiteam: "2026-12-04T13:47:45"
         const isoLocal = str.match(/T(\d{2}:\d{2})/);
         if (isoLocal) return isoLocal[1];
         const hhmm = str.match(/^(\d{2}:\d{2})/);
@@ -1048,14 +1063,33 @@
         return '';
     }
 
-    function processTimelineJSON(json) {
+    function processTimelineJSON(json, reqMeta = null) {
         if (!json || !Array.isArray(json.groups) || !Array.isArray(json.items)) return;
 
+        // 1. Descobre quais polos (SJ / LF) o despachante selecionou no filtro da tela
+        const hasExplicitOrgFilter = Boolean(reqMeta && Array.isArray(reqMeta.organizationIdList) && reqMeta.organizationIdList.length > 0);
+        let detectedPolos = [];
+        if (hasExplicitOrgFilter) {
+            detectedPolos = [...new Set(
+                reqMeta.organizationIdList.map(id => ORG_ID_TO_POLO[Number(id)]).filter(Boolean)
+            )];
+        }
+        timelineIsSubFiltered = Boolean(
+            (reqMeta?.workUnitIdList && reqMeta.workUnitIdList.length > 0) ||
+            (reqMeta?.vehicleIdList && reqMeta.vehicleIdList.length > 0)
+        );
+
         const teamToParentName = new Map();
+        const teamToParentOrgId = new Map();
         json.groups.forEach(g => {
             if (g.treeLevel !== 2 && Array.isArray(g.nestedGroups)) {
                 const pName = g.name || g.content || g.data?.name || '';
-                g.nestedGroups.forEach(childId => teamToParentName.set(String(childId), pName));
+                const pOrgId = g.data?.organizationId ?? g.organizationId ?? null;
+                g.nestedGroups.forEach(childId => {
+                    const cid = String(childId);
+                    teamToParentName.set(cid, pName);
+                    if (pOrgId !== null) teamToParentOrgId.set(cid, pOrgId);
+                });
             }
         });
 
@@ -1064,14 +1098,16 @@
         const groupRegionalMap = new Map();
         const groupElecMap = new Map();
         const teamsMap = new Map();
+        const inferredPolos = new Set();
 
         json.groups.forEach(g => {
             if (g.treeLevel === 2 && g.id) {
                 const gid = String(g.id);
                 const fullName = g.name || g.data?.name || 'Equipe desconhecida';
                 const parentName = teamToParentName.get(gid) || '';
+                const orgId = g.data?.organizationId ?? g.organizationId ?? teamToParentOrgId.get(gid) ?? null;
                 const frota = extractTeamNumber(g.data?.vehicleNumber, fullName);
-                const polo = extractRegionalLabel(parentName, fullName);
+                const polo = extractRegionalLabel(parentName, fullName, orgId);
                 const css = String(g.data?.cssClass || '').toLowerCase();
                 const isOnline = !css.includes('_off') && !css.includes('offline');
 
@@ -1080,7 +1116,9 @@
                 groupRegionalMap.set(gid, polo);
                 groupElecMap.set(gid, css === 'iconmoon-agent_on' ? 1 : 2);
 
-                if (frota && frota !== 'Equipe desconhecida') {
+                // Apenas equipes de SJ e LF entram na gestão/nuvem
+                if (ALLOWED_POLOS.has(polo) && frota && frota !== 'Equipe desconhecida') {
+                    inferredPolos.add(polo);
                     const cachedHora = teamJourneyCache.get(gid) || '';
                     const horaInicio = (cachedHora && cachedHora !== '-') ? cachedHora : extractTeamStartTime(g);
                     teamsMap.set(frota, {
@@ -1093,6 +1131,8 @@
                 }
             }
         });
+
+        activeTimelinePolos = hasExplicitOrgFilter ? detectedPolos : [...inferredPolos];
 
         const resultado = { falha: [], autodespacho: [], reprovada: [] };
         const finalizadas = [];
@@ -1115,6 +1155,9 @@
             const status = isInconsistencia ? 'Inconsistência' : (STATUS_MAP[cls] || 'Outro');
             const tipo = orderTypeCache.get(osNum) || '';
             const produtiva = item.productivity !== 'UNPRODUCTIVE';
+
+            // Bloqueio estrito: ignora completamente OSs de outros polos da Cemig (não baixa nem grava)
+            if (!ALLOWED_POLOS.has(regional)) return;
 
             allOrders.push({ os: osNum, tipo, equipe, equipeNome, regional, status, produtiva });
 
@@ -1147,7 +1190,7 @@
         updateGanttTeamUSBages();
         pushLiveGanttToCloud(false);
 
-        if (!initialBgScanScheduled && finalizadas.length > 0) {
+        if (!initialBgScanScheduled && (finalizadas.length > 0 || allGanttTeams.length > 0)) {
             initialBgScanScheduled = true;
             setTimeout(() => runBackgroundScan(false), 4000);
         }
@@ -1244,7 +1287,8 @@
                         const filtered = filterTimelinePayload(raw);
                         xhr._dtFilteredObj = filtered;
                         xhr._dtFilteredText = JSON.stringify(filtered);
-                        setTimeout(() => processTimelineJSON(filtered), 0);
+                        const reqMeta = xhr._dtTimelineReq || null;
+                        setTimeout(() => processTimelineJSON(filtered, reqMeta), 0);
                     }
                 } catch (_) {}
             }
@@ -1259,6 +1303,7 @@
             this._dtProcessed = false;
             this._dtFilteredObj = null;
             this._dtFilteredText = null;
+            this._dtTimelineReq = null;
 
             if (this._dtUrl.includes('/timeline') && origResponseTextDesc && origResponseDesc) {
                 Object.defineProperty(this, 'responseText', { configurable: true, get: () => getFilteredTimeline(this, false) });
@@ -1273,7 +1318,11 @@
             return origSetHeader.apply(this, arguments);
         };
 
-        XHR.prototype.send = function () {
+        XHR.prototype.send = function (body) {
+            if (this._dtUrl && this._dtUrl.includes('/timeline') && typeof body === 'string') {
+                try { this._dtTimelineReq = JSON.parse(body); } catch (_) {}
+            }
+
             this.addEventListener('load', function () {
                 try {
                     const ct = this.getResponseHeader('content-type') || '';
@@ -1289,7 +1338,8 @@
                                     persistCaches();
                                 }
                             } else if (Array.isArray(json.groups) && Array.isArray(json.items)) {
-                                setTimeout(() => processTimelineJSON(filterTimelinePayload(json)), 0);
+                                const reqMeta = this._dtTimelineReq || null;
+                                setTimeout(() => processTimelineJSON(filterTimelinePayload(json), reqMeta), 0);
                             } else {
                                 setTimeout(() => harvestTypesFromJSON(json, null), 0);
                             }
@@ -1560,7 +1610,7 @@
     }
 
     // =========================================================================
-    // LOOP SILENCIOSO A CADA 1 MINUTO (GOTEJAMENTO + MANOBRA MÃE SOB DEMANDA)
+    // LOOP SILENCIOSO A CADA 1 MINUTO (SOMENTE SJ E LF)
     // =========================================================================
 
     async function runBackgroundScan(scanAll = false, onProgress = null, skipCloudRead = false) {
@@ -1589,6 +1639,7 @@
                     if (res && res.isNew) {
                         novosParaNuvem.push({
                             os: item.os,
+                            polo: item.regional,
                             tipo: orderTypeCache.get(item.os) || item.tipo || '',
                             equipe: item.equipe,
                             ...res.info
@@ -1611,7 +1662,7 @@
                 }
             }
 
-            // Consulta sob demanda de Manobra Mãe apenas para MAs abertas quando houver -M no Painel de Bordo
+            // Consulta sob demanda de Manobra Mãe apenas para MAs abertas (SJ/LF)
             const hasOpenManobraInPanel = liveOcorrenciasCache.some(o => String(o.Tag || '').toUpperCase() === 'M');
             if (hasOpenManobraInPanel && !rateLimited && !scanAll) {
                 const openMAs = allGanttOrders.filter(it => {
@@ -1635,7 +1686,7 @@
                 if (foundAnyMae) pushLiveGanttToCloud(true);
             }
 
-            // Consulta startOfJourney (1x por dia por equipe) para classificar turnos corretamente
+            // Consulta startOfJourney (1x por dia por equipe SJ/LF)
             if (!rateLimited && allGanttTeams.length) {
                 const teamsMissingJourney = allGanttTeams.filter(t =>
                     t.workUnitId && /^\d+$/.test(String(t.workUnitId)) && !teamJourneyCache.has(String(t.workUnitId))
@@ -1661,7 +1712,6 @@
                 if (foundAnyJourney) pushLiveGanttToCloud(true);
             }
 
-            // Garante sincronização periódica de Live_Gantt e Equipes_Do_Dia a cada 1 min
             pushLiveGanttToCloud(false);
         } finally {
             bgScanRunning = false;
@@ -2025,6 +2075,7 @@
                 if (isCloudEnabled()) {
                     await pushRecordsToCloud([{
                         os,
+                        polo: item.regional,
                         tipo,
                         equipe: item.equipe,
                         ...updated
@@ -2051,6 +2102,7 @@
                 if (res && res.isNew && isCloudEnabled()) {
                     await pushRecordsToCloud([{
                         os,
+                        polo: item.regional,
                         tipo: orderTypeCache.get(os) || item.tipo || '',
                         equipe: item.equipe,
                         ...res.info
@@ -2227,7 +2279,7 @@
             ramalPill.style.color = '#2dd4bf';
             ramalPill.style.background = 'rgba(20, 184, 166, 0.15)';
             ramalPill.style.borderColor = '#14b8a6';
-            ramalPill.title = 'Analisar consumo de Ramal nas OSs Concluídas/Finalizadas';
+            ramalPill.title = 'Analisar consumo de Ramal nas OSs Concluídas/Finalizadas (SJ/LF)';
             ramalPill.innerHTML = `<i class="pi pi-sliders-h"></i> Ramal <span class="dt-tag-count">0 fin.</span>`;
             ramalPill.addEventListener('click', () => openRamalModal(false));
             bar.appendChild(ramalPill);
@@ -2238,7 +2290,7 @@
             usPill.style.color = '#4ade80';
             usPill.style.background = 'rgba(34, 197, 94, 0.15)';
             usPill.style.borderColor = '#22c55e';
-            usPill.title = 'Produção em US das OSs Concluídas/Finalizadas';
+            usPill.title = 'Produção em US das OSs Concluídas/Finalizadas (SJ/LF)';
             usPill.innerHTML = `<i class="pi pi-chart-bar"></i> US <span class="dt-tag-count">0,00</span>`;
             usPill.addEventListener('click', () => openUSModal(false, false));
             bar.appendChild(usPill);
@@ -2439,7 +2491,7 @@
 
         const lista = dadosAtuais[activeKey];
         if (!lista.length) {
-            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS encontrada com esta tag no Gantt atual.</div>`;
+            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS encontrada com esta tag no Gantt atual (SJ/LF).</div>`;
             footerEl.style.display = 'none';
         } else {
             const rows = lista.map((item) => {
@@ -2530,7 +2582,7 @@
             progressEl.style.display = 'none';
             totalBadge.textContent = '0,00 US';
             pendingBadge.textContent = '';
-            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS Finalizada / Concluída / Inconsistência no Gantt atual.</div>`;
+            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS Finalizada / Concluída / Inconsistência (SJ/LF) no Gantt atual.</div>`;
             return;
         }
 
@@ -2559,7 +2611,7 @@
             progressEl.style.display = 'none';
         }
 
-        cloudInfoEl.textContent = `Cache (3d): ${ramalCache.size} OSs • ${cloudStatus}`;
+        cloudInfoEl.textContent = `Polos: ${activeTimelinePolos.join('/') || '-'} • Cache (3d): ${ramalCache.size} OSs • ${cloudStatus}`;
 
         const porEquipe = new Map();
         let totalGeralUS = 0;
@@ -2734,7 +2786,7 @@
         if (!finalizadasAtuais.length) {
             progressEl.style.display = 'none';
             totalBadge.textContent = '0 m';
-            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS Finalizada / Concluída no Gantt atual.</div>`;
+            bodyEl.innerHTML = `<div class="dt-empty">Nenhuma OS Finalizada / Concluída (SJ/LF) no Gantt atual.</div>`;
             return;
         }
 
@@ -2760,7 +2812,7 @@
             progressEl.style.display = 'none';
         }
 
-        cacheInfoEl.textContent = `Cache (3d): ${ramalCache.size} OSs • ${cloudStatus}`;
+        cacheInfoEl.textContent = `Polos: ${activeTimelinePolos.join('/') || '-'} • Cache (3d): ${ramalCache.size} OSs • ${cloudStatus}`;
 
         const porEquipe = new Map();
         let totalGeral = 0;
