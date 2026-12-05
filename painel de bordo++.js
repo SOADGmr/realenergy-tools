@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Painel de Bordo ++ (S.A.D. Edition)
 // @namespace    marco.guedes.e259671
-// @version      5.1.0
-// @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam (Live_Gantt + Equipes_Do_Dia + Manobra Mãe + Baixa Instantânea + Live_Ocorrencias).
+// @version      5.2.0
+// @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam e Relogin Automático Blindado (GM_openInTab + Recuperação de Ciclo).
 // @author       Marco Guedes
 // @match        *https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
 // @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
 // @grant        window.open
+// @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
 // @connect      docs.google.com
 // @connect      googleusercontent.com
@@ -27,6 +28,8 @@
     // Banco Unificado (mesmo Apps Script v5.0 do Digiteam)
     const CLOUD_API_URL = 'https://script.google.com/macros/s/AKfycbzJZ2wlcpLMwPPsgwZ_enr9bis6QLSmv2dBZVNenXLiNEaRQSvGgyqTr5vfW__wwloW/exec';
     const CLOUD_API_TOKEN = 'REAL_ENERGY_2026';
+
+    const LOGIN_AUTOCLOSE_URL = 'https://geo.cemig.com.br/painel_de_bordo/Account?autoclose=true';
 
     const DEFAULT_CONFIG = {
         panelTitle: 'Painel de Ocorrências Real',
@@ -266,6 +269,7 @@
             DAILY_HISTORY: 'cemig_daily_history_v3',
             LOGIN_LAST_SEEN: 'cemig_login_last_seen',
             LOGIN_SUCCESS_SIGNAL: 'cemig_login_success_signal',
+            LOGIN_FAILED_SIGNAL: 'cemig_login_failed_signal',
             PCADEC_CACHE: 'cemig_pcadec_cache_v2'
         },
 
@@ -281,7 +285,14 @@
         },
 
         saveSettings(newSettings) { localStorage.setItem(this.KEYS.USER_SETTINGS, JSON.stringify(newSettings)); },
-        isLoginPageOpen() { return (Date.now() - parseInt(localStorage.getItem(this.KEYS.LOGIN_LAST_SEEN) || '0', 10)) < 15000; },
+        isLoginPageOpen() { return (Date.now() - parseInt(localStorage.getItem(this.KEYS.LOGIN_LAST_SEEN) || '0', 10)) < 12000; },
+        hasRecentLoginFailure() {
+            const failTs = parseInt(localStorage.getItem(this.KEYS.LOGIN_FAILED_SIGNAL) || '0', 10);
+            const okTs = parseInt(localStorage.getItem(this.KEYS.LOGIN_SUCCESS_SIGNAL) || '0', 10);
+            // Considera falha ativa se ocorreu nos últimos 10 min e depois do último sucesso
+            return failTs > okTs && (Date.now() - failTs) < 600000;
+        },
+        clearLoginFailure() { localStorage.removeItem(this.KEYS.LOGIN_FAILED_SIGNAL); },
 
         getAcknowledgedAlarms() {
             try {
@@ -631,7 +642,7 @@
             .re-status-bar { display: flex; gap: 8px; font-size: 12px; align-items: center; }
             #dvAtualizacao, #re-digiteam-status { background-color: var(--re-bg-elevated) !important; color: var(--re-text-secondary) !important; padding: 4px 10px !important; border-radius: 4px !important; border: 1px solid var(--re-border); font-weight: 500; font-size: 11px; }
             #re-digiteam-status { color: #2dd4bf !important; border-color: rgba(20, 184, 166, 0.45); }
-            #dvStatus { background-color: #dc2626 !important; color: #ffffff !important; padding: 4px 12px !important; border-radius: 4px !important; font-weight: 600; animation: re-pulse 1.5s infinite; }
+            #dvStatus { background-color: #dc2626 !important; color: #ffffff !important; padding: 4px 12px !important; border-radius: 4px !important; font-weight: 600; animation: re-pulse 1.5s infinite; cursor: pointer; }
             @keyframes re-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
 
             .re-btn, .excel_button {
@@ -1673,39 +1684,160 @@
         }));
     }
 
+    /* ==========================================================================
+       8. GERENCIADOR BLINDADO DE SESSÃO E RELOGIN AUTOMÁTICO
+       ========================================================================== */
     function setupSessionAndAutoRefresh(table) {
         const settings = StorageManager.getSettings();
-        let tabOpenedForStatus = false;
+        const LOGIN_COOLDOWN_MS = 45000; // Aguarda 45s antes de tentar reabrir caso algo falhe
+        const MAX_AUTO_ATTEMPTS = 3;     // Evita loop infinito se a senha estiver incorreta/bloqueada
 
+        let isSessionExpired = false;
+        let lastLoginAttemptTs = 0;
+        let consecutiveAttempts = 0;
+
+        // Evita pop-up de erro nativo do DataTables quando o servidor devolve HTML de login ou 401/403
+        if ($.fn.dataTable && $.fn.dataTable.ext) {
+            $.fn.dataTable.ext.errMode = 'none';
+        }
+
+        function isStatusVisible() {
+            const $dv = $('#dvStatus');
+            return $dv.length > 0 && $dv.css('display') !== 'none';
+        }
+
+        function openLoginTab(forceManual = false) {
+            const now = Date.now();
+
+            if (!forceManual) {
+                if (StorageManager.isLoginPageOpen()) return;
+                if (StorageManager.hasRecentLoginFailure()) {
+                    $('#dvStatus').text('Falha no auto-login (clique aqui para relogar)').show();
+                    $('#dvAtualizacao').hide();
+                    return;
+                }
+                if (consecutiveAttempts >= MAX_AUTO_ATTEMPTS) {
+                    $('#dvStatus').text('Sessão expirada — Clique aqui para relogar').show();
+                    $('#dvAtualizacao').hide();
+                    return;
+                }
+                if (now - lastLoginAttemptTs < LOGIN_COOLDOWN_MS) return;
+            } else {
+                consecutiveAttempts = 0;
+                StorageManager.clearLoginFailure();
+            }
+
+            lastLoginAttemptTs = now;
+            consecutiveAttempts++;
+
+            try {
+                // GM_openInTab ignora bloqueador de pop-ups do navegador e funciona mesmo em aba em segundo plano
+                if (typeof GM_openInTab === 'function') {
+                    GM_openInTab(LOGIN_AUTOCLOSE_URL, { active: false, insert: true, setParent: true });
+                } else {
+                    window.open(LOGIN_AUTOCLOSE_URL, '_blank');
+                }
+            } catch (err) {
+                console.error('[Painel de Bordo ++] Erro ao abrir aba de login:', err);
+                window.open(LOGIN_AUTOCLOSE_URL, '_blank');
+            }
+        }
+
+        function markSessionExpired(reason) {
+            isSessionExpired = true;
+            $('#dvAtualizacao').hide();
+            $('#dvStatus').show();
+            console.warn('[Painel de Bordo ++] Sessão expirada detectada:', reason);
+            openLoginTab(false);
+        }
+
+        function markSessionHealthy() {
+            isSessionExpired = false;
+            consecutiveAttempts = 0;
+            lastLoginAttemptTs = 0;
+            StorageManager.clearLoginFailure();
+            $('#dvStatus').text('A sua sessão expirou!').hide();
+            $('#dvAtualizacao').show();
+        }
+
+        // Permite clique manual direto no aviso vermelho para forçar relogin imediatamente
+        $('#dvStatus')
+            .attr('title', 'Clique aqui para abrir a tela de login agora')
+            .off('click.relogin')
+            .on('click.relogin', () => openLoginTab(true));
+
+        // 1. Intercepta resposta XHR do DataTables (cobre AcessDenied, 401/403 e redirect para HTML de login)
+        $('#tabela-de-dados-clientes').on('xhr.dt', function(e, dtSettings, json, xhr) {
+            if (json && json.AcessDenied) {
+                markSessionExpired('json.AcessDenied');
+                return;
+            }
+            const httpStatus = xhr ? xhr.status : 0;
+            const respText = xhr && typeof xhr.responseText === 'string' ? xhr.responseText : '';
+            if (httpStatus === 401 || httpStatus === 403 || (!json && respText.toLowerCase().includes('/account/login'))) {
+                markSessionExpired(`XHR inválido (HTTP ${httpStatus})`);
+                return;
+            }
+            if (json && Array.isArray(json.data)) {
+                markSessionHealthy();
+            }
+        });
+
+        // 2. Intercepta erros de rede/parse do DataTables (ex.: servidor retornou página de login em HTML)
+        $('#tabela-de-dados-clientes').on('error.dt', function(e, dtSettings, techNote, message) {
+            console.warn('[Painel de Bordo ++] Erro DataTables:', message);
+            markSessionExpired('error.dt');
+        });
+
+        // 3. Ciclo principal de atualização e vigilância de sessão (destrava automaticamente após cooldown)
         setInterval(() => {
+            if (isSessionExpired || isStatusVisible()) {
+                openLoginTab(false);
+            }
             if (!StorageManager.isLoginPageOpen()) {
                 table.ajax.reload(null, false);
                 $('#spnUltimaAtualizacao').text(new Date(Date.now() + settings.refreshIntervalMs).toLocaleTimeString('pt-BR'));
             }
         }, settings.refreshIntervalMs);
 
+        // Vigilância leve a cada 20s caso a sessão esteja caída (não espera 2 min para tentar novamente após cooldown)
+        setInterval(() => {
+            if (isSessionExpired || isStatusVisible()) {
+                openLoginTab(false);
+            }
+        }, 20000);
+
+        // 4. Escuta sinais vindos da aba de Auto Login via localStorage
         window.addEventListener('storage', (event) => {
             if (event.key === StorageManager.KEYS.LOGIN_SUCCESS_SIGNAL && event.newValue) {
-                $('#dvStatus').hide();
-                $('#dvAtualizacao').show();
-                tabOpenedForStatus = false;
+                markSessionHealthy();
                 table.ajax.reload(null, false);
+            } else if (event.key === StorageManager.KEYS.LOGIN_FAILED_SIGNAL && event.newValue) {
+                $('#dvStatus').text('Falha no auto-login (clique aqui para relogar)').show();
+                $('#dvAtualizacao').hide();
             }
         });
 
+        // 5. Observador do #dvStatus + checagem imediata para corrigir falha no início da jornada
         const observer = new MutationObserver(() => {
-            if ($('#dvStatus').css('display') !== 'none') {
-                $('#dvAtualizacao').hide();
-                if (!tabOpenedForStatus && !StorageManager.isLoginPageOpen()) {
-                    window.open('https://geo.cemig.com.br/painel_de_bordo/Account?autoclose=true', '_blank');
-                    tabOpenedForStatus = true;
-                }
-            } else {
-                $('#dvAtualizacao').show();
-                tabOpenedForStatus = false;
+            if (isStatusVisible()) {
+                markSessionExpired('MutationObserver #dvStatus');
             }
         });
-        if ($('#dvStatus').length) observer.observe($('#dvStatus')[0], { attributes: true, attributeFilter: ['style'] });
+        if ($('#dvStatus').length) {
+            observer.observe($('#dvStatus')[0], { attributes: true, attributeFilter: ['style'] });
+            // Checagem imediata: se a CEMIG já exibiu #dvStatus ANTES do observer ser ligado
+            if (isStatusVisible()) {
+                markSessionExpired('Estado inicial #dvStatus já visível');
+            }
+        }
+
+        // 6. Se a aba voltar ao foco e estiver expirada, dispara checagem imediata
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && (isSessionExpired || isStatusVisible())) {
+                openLoginTab(false);
+            }
+        });
     }
 
     injectStyles();
