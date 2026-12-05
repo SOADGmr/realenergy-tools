@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Auto Login CEMIG - Painel de Bordo
 // @namespace    http://tampermonkey.net/
-// @version      2.4.0
-// @description  Login automático com suporte a Contratada/CNPJ, interface amigável para atualização de credenciais, Heartbeat anti-loop e sinalização instantânea pós-login.
+// @version      2.5.0
+// @description  Login automático com suporte a Contratada/CNPJ, fechamento garantido via GM, limpeza imediata de Heartbeat e sinalização de sucesso/falha para o Painel de Bordo.
 // @author       Marco Antônio Guedes
 // @match        https://geo.cemig.com.br/painel_de_bordo/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        window.close
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/Autologin%20Painel%20de%20Bordo.js
 // @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/Autologin%20Painel%20de%20Bordo.js
 // ==/UserScript==
@@ -23,7 +24,8 @@
         ATTEMPT: 'cemig_tentativa_login',
         AUTOCLOSE: 'cemig_autoclose_tab',
         LAST_SEEN: 'cemig_login_last_seen',
-        SUCCESS_SIGNAL: 'cemig_login_success_signal'
+        SUCCESS_SIGNAL: 'cemig_login_success_signal',
+        FAILED_SIGNAL: 'cemig_login_failed_signal'
     };
 
     const isLoginPage = window.location.href.toLowerCase().includes('/account');
@@ -31,13 +33,56 @@
     if (!isLoginPage) {
         sessionStorage.removeItem(KEYS.ATTEMPT);
         localStorage.removeItem(KEYS.LAST_SEEN);
+        localStorage.removeItem(KEYS.FAILED_SIGNAL);
         localStorage.setItem(KEYS.SUCCESS_SIGNAL, Date.now().toString());
 
         if (sessionStorage.getItem(KEYS.AUTOCLOSE) === 'true') {
             sessionStorage.removeItem(KEYS.AUTOCLOSE);
-            window.close();
+            // Pequeno atraso para garantir propagação do evento storage antes de fechar a aba
+            setTimeout(() => window.close(), 250);
         }
         return;
+    }
+
+    if (window.location.search.includes('autoclose=true')) {
+        sessionStorage.setItem(KEYS.AUTOCLOSE, 'true');
+    }
+
+    function keepAlive() {
+        localStorage.setItem(KEYS.LAST_SEEN, Date.now().toString());
+    }
+    keepAlive();
+    const keepAliveTimer = setInterval(keepAlive, 4000);
+
+    // Limpa o heartbeat imediatamente ao fechar/sair da aba de login
+    window.addEventListener('beforeunload', () => {
+        clearInterval(keepAliveTimer);
+        localStorage.removeItem(KEYS.LAST_SEEN);
+    });
+
+    function iniciarAutoLogin() {
+        const savedUser = GM_getValue(KEYS.USER, '');
+        const savedPass = GM_getValue(KEYS.PASS, '');
+        const savedCnpj = GM_getValue(KEYS.CNPJ, DEFAULT_CNPJ) || DEFAULT_CNPJ;
+        const justAttempted = sessionStorage.getItem(KEYS.ATTEMPT);
+        const hasServerError = Boolean(document.querySelector('.alert-danger'));
+
+        if (justAttempted || hasServerError) {
+            sessionStorage.removeItem(KEYS.ATTEMPT);
+            localStorage.setItem(KEYS.FAILED_SIGNAL, Date.now().toString());
+            mostrarInterfaceAtualizacao(false);
+        } else if (savedUser !== '' && savedPass !== '') {
+            // Aguarda um breve instante para o jQuery/maskedinput da página inicializar o campo CNPJ
+            setTimeout(() => realizarLogin(savedUser, savedPass, savedCnpj), 150);
+        } else {
+            mostrarInterfaceAtualizacao(true);
+        }
+    }
+
+    if (document.readyState === 'complete') {
+        iniciarAutoLogin();
+    } else {
+        window.addEventListener('load', iniciarAutoLogin);
     }
 
     if (window.location.search.includes('autoclose=true')) {
@@ -155,6 +200,7 @@
                     GM_setValue(KEYS.USER, userVal);
                     GM_setValue(KEYS.PASS, passVal);
                     GM_setValue(KEYS.CNPJ, cnpjVal);
+                    localStorage.removeItem(KEYS.FAILED_SIGNAL);
                     document.getElementById('painel-novas-creds').remove();
                     realizarLogin(userVal, passVal, cnpjVal);
                 } else {
