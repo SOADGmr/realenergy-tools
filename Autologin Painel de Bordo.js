@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Auto Login CEMIG - Painel de Bordo
 // @namespace    http://tampermonkey.net/
-// @version      2.5.0
-// @description  Login automático com suporte a Contratada/CNPJ, fechamento garantido via GM, limpeza imediata de Heartbeat e sinalização de sucesso/falha para o Painel de Bordo.
+// @version      2.6.0
+// @description  Login automático com suporte a Contratada/CNPJ, fechamento garantido apenas para abas solicitadas pelo painel, limpeza imediata de Heartbeat e sinalização de sucesso/falha.
 // @author       Marco Antônio Guedes
+// @match        https://geo.cemig.com.br/painel_de_bordo
 // @match        https://geo.cemig.com.br/painel_de_bordo/*
+// @match        https://geo.cemig.com.br/painel_de_bordo?*
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        window.close
@@ -25,21 +27,45 @@
         AUTOCLOSE: 'cemig_autoclose_tab',
         LAST_SEEN: 'cemig_login_last_seen',
         SUCCESS_SIGNAL: 'cemig_login_success_signal',
-        FAILED_SIGNAL: 'cemig_login_failed_signal'
+        FAILED_SIGNAL: 'cemig_login_failed_signal',
+        LOGIN_REQUESTED_TS: 'cemig_login_requested_ts'
     };
 
-    const isLoginPage = window.location.href.toLowerCase().includes('/account');
+    const currentUrlLower = window.location.href.toLowerCase();
+    const isLoginPage = currentUrlLower.includes('/account');
+    const isPanelClientesPage = currentUrlLower.includes('/geo/clientes');
 
     if (!isLoginPage) {
+        // Na própria aba do Painel de Bordo (/Geo/Clientes), não interferimos nem fechamos a aba
+        if (isPanelClientesPage) return;
+
+        const shouldAutoClose =
+            sessionStorage.getItem(KEYS.AUTOCLOSE) === 'true' ||
+            window.location.search.includes('autoclose=true');
+        const cameFromLogin =
+            sessionStorage.getItem(KEYS.ATTEMPT) === 'true' ||
+            (document.referrer || '').toLowerCase().includes('/account');
+        const requestedRecently =
+            (Date.now() - parseInt(localStorage.getItem(KEYS.LOGIN_REQUESTED_TS) || '0', 10)) < 120000;
+
         sessionStorage.removeItem(KEYS.ATTEMPT);
         localStorage.removeItem(KEYS.LAST_SEEN);
         localStorage.removeItem(KEYS.FAILED_SIGNAL);
-        localStorage.setItem(KEYS.SUCCESS_SIGNAL, Date.now().toString());
 
-        if (sessionStorage.getItem(KEYS.AUTOCLOSE) === 'true') {
+        // Sinaliza sucesso para o Painel de Bordo recarregar instantaneamente
+        if (shouldAutoClose || cameFromLogin || requestedRecently) {
+            localStorage.setItem(KEYS.SUCCESS_SIGNAL, Date.now().toString());
+        }
+
+        // Fecha a aba SOMENTE se o login tiver sido solicitado pelo Painel de Bordo (?autoclose=true)
+        if (shouldAutoClose) {
             sessionStorage.removeItem(KEYS.AUTOCLOSE);
-            // Pequeno atraso para garantir propagação do evento storage antes de fechar a aba
-            setTimeout(() => window.close(), 250);
+            const tentarFechar = () => {
+                try { window.close(); } catch (_) {}
+            };
+            setTimeout(tentarFechar, 250);
+            setTimeout(tentarFechar, 750);
+            setTimeout(tentarFechar, 1500);
         }
         return;
     }
@@ -84,34 +110,6 @@
     } else {
         window.addEventListener('load', iniciarAutoLogin);
     }
-
-    if (window.location.search.includes('autoclose=true')) {
-        sessionStorage.setItem(KEYS.AUTOCLOSE, 'true');
-    }
-
-    function keepAlive() {
-        localStorage.setItem(KEYS.LAST_SEEN, Date.now().toString());
-    }
-    keepAlive();
-    setInterval(keepAlive, 4000);
-
-    window.addEventListener('load', function() {
-        const savedUser = GM_getValue(KEYS.USER, '');
-        const savedPass = GM_getValue(KEYS.PASS, '');
-        const savedCnpj = GM_getValue(KEYS.CNPJ, DEFAULT_CNPJ) || DEFAULT_CNPJ;
-        const justAttempted = sessionStorage.getItem(KEYS.ATTEMPT);
-        const hasServerError = Boolean(document.querySelector('.alert-danger'));
-
-        if (justAttempted || hasServerError) {
-            sessionStorage.removeItem(KEYS.ATTEMPT);
-            mostrarInterfaceAtualizacao(false);
-        } else if (savedUser !== '' && savedPass !== '') {
-            // Aguarda um breve instante para o jQuery/maskedinput da página inicializar o campo CNPJ
-            setTimeout(() => realizarLogin(savedUser, savedPass, savedCnpj), 150);
-        } else {
-            mostrarInterfaceAtualizacao(true);
-        }
-    });
 
     function realizarLogin(usuario, senha, cnpj = DEFAULT_CNPJ) {
         try {
