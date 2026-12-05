@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Painel de Bordo Addon - Resumo de Polos
 // @namespace    marco.guedes.e259671
-// @version      3.2.1
-// @description  Cria cards de resumo quantitativo de serviços por município (Tela Local) e por tipo (Tela COD) para SJ e LF (Compatível com DataTables 3).
+// @version      4.0.0
+// @description  Cria cards de resumo quantitativo de serviços por município (Tela Local), por tipo (Tela COD) e Equipes em tela por turno (Manhã/Tarde/Noite) via integração Digiteam.
 // @author       Marco Guedes
 // @match        *https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
 // @grant        none
@@ -37,7 +37,7 @@
 
     function ensureContainerExists() {
         if ($('#re-addon-section').length) return $('#addon-resumo-area');
-        const $section = $(`<div id="re-addon-section"><div class="re-addon-header"><span class="re-addon-title">Resumo Quantitativo por Polo (Tela Local & Tela COD)</span></div><div id="addon-resumo-area"></div></div>`);
+        const $section = $(`<div id="re-addon-section"><div class="re-addon-header"><span class="re-addon-title">Resumo Quantitativo por Polo (Tela Local, Tela COD & Equipes)</span></div><div id="addon-resumo-area"></div></div>`);
 
         if ($('#re-cards-section').length) {
             $('#re-cards-section').after($section);
@@ -47,6 +47,42 @@
             else $('body').append($section);
         }
         return $('#addon-resumo-area');
+    }
+
+    function classifyShift(horarioStr) {
+        const m = String(horarioStr || '').trim().match(/^(\d{1,2}):(\d{2})/);
+        if (!m) return 'noite';
+        const mins = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+        // Manhã: 03:00 até 08:59 | Tarde: 09:00 até 10:59 | Noite: demais horários
+        if (mins >= 180 && mins < 540) return 'manha';
+        if (mins >= 540 && mins < 660) return 'tarde';
+        return 'noite';
+    }
+
+    function buildTeamsShiftBlock(equipesDoDia, poloTarget) {
+        const onlinePolo = (equipesDoDia || []).filter(eq =>
+            String(eq.Online || '').trim().toUpperCase() === 'SIM' &&
+            String(eq.Polo || '').trim().toUpperCase() === poloTarget
+        );
+
+        const turnos = { manha: [], tarde: [], noite: [] };
+        onlinePolo.forEach(eq => {
+            const frota = String(eq.Frota || '').trim();
+            if (!frota) return;
+            const shift = classifyShift(eq.Horario_Inicio);
+            if (!turnos[shift].includes(frota)) turnos[shift].push(frota);
+        });
+
+        Object.keys(turnos).forEach(k => turnos[k].sort());
+
+        const fmtLine = (label, list) =>
+            list.length ? `${label}: (${list.length}) - ${list.join(', ')}` : `${label}: (0)`;
+
+        return [
+            fmtLine('Equipes da Manhã em tela', turnos.manha),
+            fmtLine('Equipes da Tarde em tela', turnos.tarde),
+            fmtLine('Equipes da Noite em tela', turnos.noite)
+        ].join('\n');
     }
 
     function createSummaryCard(poloLabel, text, $container) {
@@ -62,7 +98,7 @@
         $container.append($wrapper);
     }
 
-    function renderPoloSummaries(servicesList) {
+    function renderPoloSummaries(servicesList, equipesDoDia = []) {
         injectAddonStyles();
         const $addonArea = ensureContainerExists().empty();
 
@@ -90,6 +126,7 @@
         sjText += `\n*‼️${sjCodTotal} EMERGENCIAIS NA TELA DO COD.‼️*\n\n`;
         Object.keys(sjCodCounts).forEach(tip => { sjText += `- ${sjCodCounts[tip]} ${tip === 'MA' ? 'Manobras' : tip}\n`; });
         sjText += `\n*❕Comerciais em tela*: 0 || *Vencendo*: 0❕\n\n`;
+        sjText += buildTeamsShiftBlock(equipesDoDia, 'SJ') + `\n`;
         createSummaryCard('Polo São João (SJ)', sjText, $addonArea);
 
         let lfText = `*❗${lfLocalTotal} EMERGENCIAIS NA TELA DE LF:❗*\n\n`;
@@ -97,12 +134,13 @@
         lfText += `\n*‼️${lfCodTotal} EMERGENCIAIS NA TELA DO COD.‼️*\n\n`;
         Object.keys(lfCodCounts).forEach(tip => { lfText += `- ${lfCodCounts[tip]} ${tip === 'MA' ? 'Manobras' : tip}\n`; });
         lfText += `\n*❕Comerciais em tela*: 0 || *Vencendo*: 0❕\n\n`;
+        lfText += buildTeamsShiftBlock(equipesDoDia, 'LF') + `\n`;
         createSummaryCard('Polo Lafaiete (LF)', lfText, $addonArea);
     }
 
     window.addEventListener('RealEnergy:DataProcessed', function(event) {
         if (event && event.detail && Array.isArray(event.detail.services)) {
-            renderPoloSummaries(event.detail.services);
+            renderPoloSummaries(event.detail.services, event.detail.equipesDoDia || []);
         }
     });
 
