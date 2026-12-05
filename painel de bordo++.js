@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Painel de Bordo ++ (S.A.D. Edition)
 // @namespace    marco.guedes.e259671
-// @version      4.6.0
-// @description  Painel corporativo avançado. Histórico Inteligente, Torre de Despacho com Score via Google Sheets, Trava de PCADEC Estourado.
+// @version      5.1.0
+// @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam (Live_Gantt + Equipes_Do_Dia + Manobra Mãe + Baixa Instantânea + Live_Ocorrencias).
 // @author       Marco Guedes
 // @match        *https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
@@ -11,17 +11,22 @@
 // @grant        GM_xmlhttpRequest
 // @connect      docs.google.com
 // @connect      googleusercontent.com
+// @connect      script.google.com
+// @connect      script.googleusercontent.com
 // ==/UserScript==
 
 (function() {
     'use strict';
 
     /* ==========================================================================
-       1. CONFIGURAÇÕES GERAIS E CONEXÃO COM BANCO DE DADOS
+       1. CONFIGURAÇÕES GERAIS E CONEXÃO COM BANCO UNIFICADO
        ========================================================================== */
 
-    // INSIRA AQUI O LINK TSV DA SUA PLANILHA PUBLICADA DO GOOGLE SHEETS (DEVE TERMINAR EM output=tsv)
     const PCADEC_TSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSToumh8NQ1lPqF4H_ETh1vAtLGNNylbupOSalNAY9jzdGDwc6Pk6bpHcjadN_tiR1ikdKOH7a93lgN/pub?output=tsv';
+
+    // Banco Unificado (mesmo Apps Script v5.0 do Digiteam)
+    const CLOUD_API_URL = 'https://script.google.com/macros/s/AKfycbzJZ2wlcpLMwPPsgwZ_enr9bis6QLSmv2dBZVNenXLiNEaRQSvGgyqTr5vfW__wwloW/exec';
+    const CLOUD_API_TOKEN = 'REAL_ENERGY_2026';
 
     const DEFAULT_CONFIG = {
         panelTitle: 'Painel de Ocorrências Real',
@@ -47,6 +52,207 @@
             { field: 'trr', title: 'Referência' }
         ],
         showLocalityCodeInTable: true
+    };
+
+    /* ==========================================================================
+       1.B. PONTE BIDIRECIONAL DIGITEAM <-> PAINEL DE BORDO (Live_Gantt / Live_Ocorrencias)
+       ========================================================================== */
+    const DigiteamBridge = {
+        byOs: {},          // OS -> item do Live_Gantt
+        byManobraMae: {},  // Manobra_Mae -> [itens MA do Live_Gantt]
+        equipesDoDia: [],  // Lista de equipes da aba Equipes_Do_Dia
+        totalItems: 0,
+        lastFetchTs: 0,
+        lastPushTs: 0,
+        statusLabel: 'Digiteam: conectando...',
+        onDataUpdated: null,
+
+        STATUS_RANK: {
+            'Em Execução': 6,
+            'Acionada': 5,
+            'Designada': 4,
+            'Pausada': 3,
+            'Inconsistência': 2,
+            'Concluída': 2,
+            'Finalizada': 1,
+            'Cancelada': 0,
+            'Outro': 0
+        },
+
+        isDoneStatus(st) {
+            const s = String(st || '').toLowerCase();
+            return s.includes('conclu') || s.includes('finaliz') || s.includes('inconsist');
+        },
+
+        init(callback) {
+            this.onDataUpdated = callback;
+            this.fetchLiveGantt();
+            setInterval(() => this.fetchLiveGantt(), 60000);
+        },
+
+        fetchLiveGantt() {
+            if (!CLOUD_API_URL) return;
+            const url = `${CLOUD_API_URL}?token=${encodeURIComponent(CLOUD_API_TOKEN)}&action=live_gantt`;
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                timeout: 15000,
+                onload: (res) => {
+                    try {
+                        const data = JSON.parse(res.responseText);
+                        if (!data.ok || !Array.isArray(data.liveGantt)) {
+                            this.statusLabel = 'Digiteam: erro';
+                            this.updateStatusBadge();
+                            return;
+                        }
+                        const mapOs = {};
+                        const mapMae = {};
+                        data.liveGantt.forEach(row => {
+                            const os = String(row.OS || '').trim();
+                            const mae = String(row.Manobra_Mae || '').trim();
+                            if (!os) return;
+                            mapOs[os] = row;
+                            if (mae && mae !== '-') {
+                                if (!mapMae[mae]) mapMae[mae] = [];
+                                mapMae[mae].push(row);
+                            }
+                        });
+                        this.byOs = mapOs;
+                        this.byManobraMae = mapMae;
+                        this.equipesDoDia = Array.isArray(data.equipesDoDia) ? data.equipesDoDia : [];
+                        this.totalItems = data.liveGantt.length;
+                        this.lastFetchTs = Date.now();
+                        this.statusLabel = `☁️ Digiteam OK (${this.totalItems} OSs)`;
+                        this.updateStatusBadge();
+                        if (typeof this.onDataUpdated === 'function') this.onDataUpdated();
+                    } catch (_) {
+                        this.statusLabel = 'Digiteam: falha JSON';
+                        this.updateStatusBadge();
+                    }
+                },
+                onerror: () => {
+                    this.statusLabel = 'Digiteam: offline';
+                    this.updateStatusBadge();
+                }
+            });
+        },
+
+        updateStatusBadge() {
+            const el = document.getElementById('re-digiteam-status');
+            if (el) el.textContent = this.statusLabel;
+        },
+
+        // Resolve informações do Digiteam para um serviço (-S) ou Manobra Mãe (-M)
+        resolve(sn, isManobra) {
+            const key = String(sn || '').trim();
+            if (!key) return null;
+
+            // 1. Manobra (-M): agrega todas as MAs filhas ligadas a esta Manobra Mãe
+            if (isManobra) {
+                const filhos = this.byManobraMae[key] || (this.byOs[key] ? [this.byOs[key]] : []);
+                if (!filhos.length) return null;
+
+                // Prioriza MAs ativas (não finalizadas/canceladas); se todas já acabaram, usa todas
+                const ativos = filhos.filter(f => !this.isDoneStatus(f.Status_Gantt) && f.Status_Gantt !== 'Cancelada');
+                const baseList = ativos.length ? ativos : filhos;
+
+                const equipes = [...new Set(baseList.map(f => String(f.Equipe || '').trim()).filter(Boolean))];
+                let bestStatus = baseList[0].Status_Gantt || '';
+                let bestRank = -1;
+                baseList.forEach(f => {
+                    const r = this.STATUS_RANK[f.Status_Gantt] ?? 0;
+                    if (r > bestRank) { bestRank = r; bestStatus = f.Status_Gantt; }
+                });
+
+                const allDone = ativos.length === 0 && filhos.some(f => this.isDoneStatus(f.Status_Gantt));
+                const codigos = [...new Set(filhos.map(f => String(f.Codigos || '').trim()).filter(Boolean))].join(' | ');
+
+                return {
+                    source: 'MANOBRA_MAE',
+                    equipes,
+                    equipeLabel: equipes.join(', '),
+                    status: bestStatus,
+                    isDoneInDigiteam: allDone,
+                    isInconsistency: filhos.some(f => String(f.Status_Gantt || '').toLowerCase().includes('inconsist')),
+                    codigos,
+                    filhos
+                };
+            }
+
+            // 2. Serviço normal (-S): busca direta por OS
+            const direct = this.byOs[key];
+            if (!direct) return null;
+
+            const eq = String(direct.Equipe || '').trim();
+            const st = String(direct.Status_Gantt || '').trim();
+            return {
+                source: 'OS_DIRETA',
+                equipes: eq ? [eq] : [],
+                equipeLabel: eq,
+                status: st,
+                isDoneInDigiteam: this.isDoneStatus(st),
+                isInconsistency: st.toLowerCase().includes('inconsist'),
+                codigos: String(direct.Codigos || '').trim(),
+                filhos: [direct]
+            };
+        },
+
+        // Envia ocorrências abertas do Painel de Bordo para Live_Ocorrencias (usado pelo Digiteam)
+        pushLiveOcorrencias(servicesArray, limits, force = false) {
+            if (!CLOUD_API_URL || !Array.isArray(servicesArray)) return;
+            const now = Date.now();
+            if (!force && now - this.lastPushTs < 45000) return;
+            this.lastPushTs = now;
+
+            const checkLimit = (val, limit) => limit !== null && limit !== '' && !isNaN(limit) && val >= limit;
+
+            const items = servicesArray.map(ad => {
+                const isCritical = limits.critical.enabled && (
+                    checkLimit(ad.nclSum, limits.critical.clients) ||
+                    checkLimit(ad.compSum, limits.critical.comp) ||
+                    checkLimit(ad.pcadecPercent, limits.critical.pcadec)
+                );
+                const isMedium = !isCritical && limits.medium.enabled && (
+                    checkLimit(ad.nclSum, limits.medium.clients) ||
+                    checkLimit(ad.compSum, limits.medium.comp) ||
+                    checkLimit(ad.pcadecPercent, limits.medium.pcadec)
+                );
+                const isLow = !isCritical && !isMedium && limits.low.enabled && (
+                    checkLimit(ad.nclSum, limits.low.clients) ||
+                    checkLimit(ad.compSum, limits.low.comp) ||
+                    checkLimit(ad.pcadecPercent, limits.low.pcadec)
+                );
+                const nivel = isCritical ? 'CRITICO' : (isMedium ? 'MEDIO' : (isLow ? 'BAIXO' : 'NORMAL'));
+                const rawTag = ad.rawRows?.[0]?.tag || (ad.tipS === 'MA' ? 'M' : 'S');
+
+                return {
+                    os: ad.nmb,
+                    tag: String(rawTag).toUpperCase(),
+                    tipo: ad.tipS,
+                    clientes: ad.nclSum,
+                    compFinanc: Number(ad.compSum.toFixed(2)),
+                    chi: ad.chiSum,
+                    tempoH: ad.tpeSum,
+                    conjunto: ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0].toUpperCase() : '',
+                    pcadecPct: ad.pcadecPercent || 0,
+                    pcadecLabel: ad.pcadecLabel || '0%',
+                    scoreSad: ad.score || 0,
+                    nivel
+                };
+            });
+
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: CLOUD_API_URL,
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                data: JSON.stringify({
+                    token: CLOUD_API_TOKEN,
+                    action: 'push_live_ocorrencias',
+                    items
+                }),
+                timeout: 15000
+            });
+        }
     };
 
     /* ==========================================================================
@@ -126,10 +332,9 @@
 
             Object.values(trueAggregatedMap).forEach(ad => {
                 const sn = ad.nmb;
-
                 const scoreData = DataUtils.calculateScore(ad, settings.limits);
                 ad.pcadecPercent = scoreData.pcadecPercent;
-                ad.pcadecLabel = scoreData.pcadecLabel; // Salva o label (ex: ESTOURADO ou 150%)
+                ad.pcadecLabel = scoreData.pcadecLabel;
 
                 const isCriticalNow = settings.limits.critical.enabled && (
                     checkLimit(ad.nclSum, settings.limits.critical.clients) ||
@@ -223,7 +428,7 @@
        ========================================================================== */
     const PcadecManager = {
         limitsByCjt: {},
-        daysRemaining: 30, // Fallback
+        daysRemaining: 30,
 
         async init() {
             try {
@@ -244,9 +449,7 @@
                 method: "GET",
                 url: url,
                 onload: (response) => {
-                    if (response.status === 200) {
-                        this.parseTSV(response.responseText);
-                    }
+                    if (response.status === 200) this.parseTSV(response.responseText);
                 },
                 onerror: (err) => console.error("Falha ao buscar TSV do PCADEC:", err)
             });
@@ -260,8 +463,6 @@
             if (lines.length > 0) {
                 const headers = lines[0].split('\t').map(h => h.trim().toLowerCase());
                 colSigla = headers.findIndex(h => h.includes('sigla'));
-
-                // Força encontrar a coluna EXATA de "Limite em CHI" ignorando 'restante'
                 colLimiteChi = headers.findIndex(h => h === 'limite em chi' || (h.includes('limite') && h.includes('chi')));
                 colDataBi = headers.findIndex(h => h.includes('data bi') || h.includes('data do bi'));
             }
@@ -282,9 +483,7 @@
                         limitStr = limitStr.replace(/\./g, '').replace(',', '.');
                         const limitVal = parseFloat(limitStr);
 
-                        if (sigla && !isNaN(limitVal)) {
-                            limits[sigla] = limitVal;
-                        }
+                        if (sigla && !isNaN(limitVal)) limits[sigla] = limitVal;
                     }
                 }
                 this.limitsByCjt = limits;
@@ -306,10 +505,7 @@
         calculateDaysRemaining(baseDate) {
             const base = new Date(baseDate);
             const endOfYear = new Date(base.getFullYear(), 11, 31);
-            if (isNaN(base.getTime())) {
-                this.daysRemaining = 30; // Fallback
-                return;
-            }
+            if (isNaN(base.getTime())) { this.daysRemaining = 30; return; }
             const diffTime = Math.abs(endOfYear - base);
             this.daysRemaining = Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)));
         },
@@ -319,9 +515,7 @@
             const sigla = String(cjtStr).split(' ')[0].toUpperCase();
             const limit = this.limitsByCjt[sigla];
             if (limit === undefined) return 0;
-            // Se o limite do ano na planilha já for 0 ou negativo, retornamos o valor negativo para identificação no calculateScore
             if (limit <= 0) return limit;
-
             return limit / (this.daysRemaining || 30);
         }
     };
@@ -416,7 +610,6 @@
             #tabela-de-dados-clientes > thead > tr:first-child, table.dataTable.fixedHeader-floating > thead > tr:first-child, .dt-fixedheader > thead > tr:first-child { display: none !important; }
             .dt-container > .dt-layout-row:first-child { display: none !important; }
 
-            /* Navbar Fixo no Topo */
             nav.navbar.navbar-default {
                 background-color: var(--re-bg-surface) !important; border: none !important; border-bottom: 1px solid var(--re-border) !important;
                 border-radius: 0 !important; min-height: 68px !important; padding: 8px 16px !important; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
@@ -435,8 +628,9 @@
             .re-nav-center * { pointer-events: auto; }
 
             #aTitle { font-size: 18px !important; font-weight: 700 !important; color: var(--re-text-primary) !important; text-transform: uppercase; text-decoration: none !important; margin: 0; padding: 0; letter-spacing: 0.5px; }
-            .re-status-bar { display: flex; gap: 10px; font-size: 12px; }
-            #dvAtualizacao { background-color: var(--re-bg-elevated) !important; color: var(--re-text-secondary) !important; padding: 4px 10px !important; border-radius: 4px !important; border: 1px solid var(--re-border); font-weight: 500; }
+            .re-status-bar { display: flex; gap: 8px; font-size: 12px; align-items: center; }
+            #dvAtualizacao, #re-digiteam-status { background-color: var(--re-bg-elevated) !important; color: var(--re-text-secondary) !important; padding: 4px 10px !important; border-radius: 4px !important; border: 1px solid var(--re-border); font-weight: 500; font-size: 11px; }
+            #re-digiteam-status { color: #2dd4bf !important; border-color: rgba(20, 184, 166, 0.45); }
             #dvStatus { background-color: #dc2626 !important; color: #ffffff !important; padding: 4px 12px !important; border-radius: 4px !important; font-weight: 600; animation: re-pulse 1.5s infinite; }
             @keyframes re-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
 
@@ -461,7 +655,6 @@
             input#Filter { background-color: var(--re-bg-base) !important; color: var(--re-text-primary) !important; border: 1px solid var(--re-border) !important; border-radius: 6px !important; height: 38px !important; width: 170px !important; padding: 0 12px !important; font-size: 13px !important; outline: none !important; }
             input#Filter:focus { border-color: var(--re-accent-blue) !important; }
 
-            /* Faixas de Alerta - Grid Absoluto e Perfeito */
             #re-alerts-wrapper { padding: 10px 16px 4px 16px; display: flex; flex-direction: column; gap: 8px; }
             .re-alert-section { display: flex; flex-direction: column; gap: 4px; }
             .re-alert-section:empty { display: none !important; }
@@ -471,7 +664,7 @@
                 gap: 16px; padding: 9px 14px; border-radius: 5px; font-size: 13px;
                 border: 1px solid rgba(255, 255, 255, 0.08); position: relative;
             }
-            .re-alert-left { justify-self: start; display: flex; align-items: center; gap: 12px; }
+            .re-alert-left { justify-self: start; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
             .re-alert-center { justify-self: center; display: flex; align-items: center; gap: 10px; }
             .re-alert-right { justify-self: end; display: flex; align-items: center; gap: 16px; }
 
@@ -479,14 +672,18 @@
             .level-critical-ack { background-color: var(--re-critical-bg); border-left: 4px solid var(--re-critical-border); color: #fecaca; }
             .level-medium { background-color: var(--re-medium-bg); border-left: 4px solid var(--re-medium-border); color: #fed7aa; }
             .level-low { background-color: var(--re-low-bg); border-left: 4px solid var(--re-low-border); color: #fef08a; }
+            .level-done-dt { background-color: rgba(22, 163, 74, 0.16) !important; border-left: 4px solid #22c55e !important; color: #dcfce7 !important; }
             .re-normal-banner { background-color: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.3); border-left: 4px solid var(--re-ok-green); color: #bbf7d0; padding: 10px 16px; border-radius: 5px; font-size: 13px; font-weight: 500; display: flex; justify-content: space-between; align-items: center; }
 
             .ack-btn { background-color: #b91c1c; color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 4px; padding: 5px 12px; font-weight: 700; font-size: 12px; cursor: pointer; }
             .ack-btn:hover { background-color: #991b1b; }
             .re-ack-status { font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 4px; background-color: rgba(255, 255, 255, 0.08); color: var(--re-text-secondary); }
 
-            .re-alert-id { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: #ffffff; white-space: nowrap; }
+            .re-alert-id { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; color: #ffffff; white-space: nowrap; flex-wrap: wrap; }
             .re-polo-badge { font-size: 11px; padding: 2px 6px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.15); color: #ffffff; }
+            .re-dt-badge { font-size: 10px; padding: 2px 6px; border-radius: 3px; font-weight: 700; letter-spacing: 0.3px; }
+            .re-dt-done { background: #166534; color: #dcfce7; border: 1px solid #22c55e; }
+            .re-dt-live { background: #0f766e; color: #ccfbf1; border: 1px solid #14b8a6; }
             .re-alert-location { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
             .re-alert-location .re-alim { color: rgba(255, 255, 255, 0.75); font-size: 12px; background-color: rgba(0, 0, 0, 0.25); padding: 2px 7px; border-radius: 4px; }
 
@@ -496,7 +693,6 @@
             .re-row-action-btn { background-color: rgba(255, 255, 255, 0.1); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 4px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; text-transform: uppercase; transition: 0.15s; }
             .re-row-action-btn:hover { background-color: rgba(255, 255, 255, 0.2); }
 
-            /* Tabela e Cabeçalho Fixo (FixedHeader) */
             .row { margin-left: 0 !important; margin-right: 0 !important; }
             .col-md-12.col-lg-12 { padding-left: 16px !important; padding-right: 16px !important; }
             .dt-container, .dataTables_wrapper { background-color: var(--re-bg-surface) !important; border: 1px solid var(--re-border); border-radius: 6px; padding: 0 !important; width: 100% !important; margin-top: 6px; }
@@ -513,7 +709,6 @@
             .dt-paging .dt-paging-button { color: var(--re-text-primary) !important; background: var(--re-bg-elevated) !important; border: 1px solid var(--re-border) !important; border-radius: 4px !important; margin: 0 2px !important; padding: 3px 9px !important; }
             .dt-paging .dt-paging-button.current { background: var(--re-accent-blue) !important; border-color: var(--re-accent-blue) !important; color: #fff !important; }
 
-            /* Cards */
             #re-cards-section { padding: 14px 16px 6px 16px; background-color: var(--re-bg-base); margin-top: 20px; }
             .re-section-header { display: flex; justify-content: space-between; margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--re-border); }
             .re-section-title { font-size: 13px; font-weight: 600; text-transform: uppercase; color: var(--re-text-secondary); }
@@ -529,7 +724,6 @@
             .copy-button.copied { background-color: #16a34a !important; }
             .re-card-secondary-btn { background-color: #e5e7eb; color: #374151; border: none; border-radius: 4px; padding: 5px 9px; font-size: 11px; font-weight: 600; text-transform: uppercase; cursor: pointer; }
 
-            /* Modais */
             .re-modal-overlay { position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.7); display: none; align-items: center; justify-content: center; z-index: 100000; padding: 20px; }
             .re-modal-overlay.open { display: flex; }
             .re-modal-box { background-color: var(--re-bg-surface); color: var(--re-text-primary); border: 1px solid var(--re-border); border-radius: 8px; width: 100%; max-width: 900px; max-height: 90vh; display: flex; flex-direction: column; }
@@ -547,7 +741,6 @@
             .re-timeline-list li { padding: 6px 0 6px 14px; position: relative; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
             .re-timeline-list li::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background-color: var(--re-accent-blue); position: absolute; left: -5px; top: 11px; }
 
-            /* Configurações (Matriz Tabela) */
             .re-settings-table { width: 100%; border-collapse: collapse; margin-top: 10px; margin-bottom: 20px; }
             .re-settings-table th { font-size: 11px; color: var(--re-text-secondary); text-transform: uppercase; padding: 8px 4px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: center; font-weight:600;}
             .re-settings-table td { padding: 12px 6px; border-bottom: 1px solid rgba(255,255,255,0.05); text-align: center; vertical-align: middle; }
@@ -569,7 +762,6 @@
             input[type=range].re-range::-webkit-slider-thumb { -webkit-appearance: none; height: 16px; width: 16px; border-radius: 50%; background: var(--re-accent-blue); cursor: pointer; margin-top: -6px; }
             input[type=range].re-range::-webkit-slider-runnable-track { width: 100%; height: 4px; cursor: pointer; background: var(--re-border); border-radius: 2px; }
 
-            /* Torre de Despacho */
             #re-tower-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; height: 100%; min-height: 50vh;}
             .re-tower-col { background: var(--re-bg-base); border: 1px solid var(--re-border); border-radius: 6px; display: flex; flex-direction: column; overflow: hidden; height: 65vh; }
             .re-tower-col-header { background: var(--re-bg-elevated); padding: 10px 12px; font-weight: 700; font-size: 13px; border-bottom: 1px solid var(--re-border); display: flex; justify-content: space-between; align-items: center; }
@@ -578,6 +770,7 @@
             .re-tower-item.critical-score { border-left-color: #ef4444; }
             .re-tower-item.high-score { border-left-color: #f97316; }
             .re-tower-item.medium-score { border-left-color: #eab308; }
+            .re-tower-item.done-dt { border-left-color: #22c55e; background: #f0fdf4; }
             .re-tower-item-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 700; font-size: 13px; }
             .re-tower-item-score { color: var(--re-accent-blue); font-weight: 700; font-size: 13px;}
             .re-tower-item-pills { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -625,7 +818,6 @@
             });
         },
         calculateScore(ad, limits) {
-            // Nota sem impacto = Score 0
             if (ad.nclSum === 0 && ad.compSum === 0 && ad.chiSum === 0) {
                 return { total: 0, pcadec: 0, pcadecPercent: 0, pcadecLabel: '0%' };
             }
@@ -637,7 +829,6 @@
             const sigla = ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0].toUpperCase() : '';
             const limitAnual = PcadecManager.limitsByCjt[sigla];
 
-            // Trava de PCADEC Estourado ou Cálculo Real
             if (limitAnual !== undefined) {
                 if (limitAnual <= 0) {
                     pcadecScore = 0;
@@ -645,9 +836,7 @@
                     pcadecLabel = 'ESTOURADO';
                 } else {
                     let tetoDiario = limitAnual / (PcadecManager.daysRemaining || 30);
-                    // Previne divisão por frações minúsculas (ex: 0.001) para o score não ir a 24 milhões
                     if (tetoDiario > 0 && tetoDiario < 1) tetoDiario = 1;
-
                     pcadecScore = (ad.chiSum / tetoDiario) * 350;
                     pcadecPercent = Math.round((ad.chiSum / tetoDiario) * 100);
                     pcadecLabel = pcadecPercent + '%';
@@ -656,11 +845,8 @@
 
             const baseComp = limits?.critical?.comp || 500;
             const baseCli = limits?.critical?.clients || 100;
-
             let compScore = (ad.compSum / baseComp) * 350;
             let cliScore = (ad.nclSum / baseCli) * 150;
-
-            // Tempo só pontua se houver clientes desligados ou prejuízo rolando
             let timeScore = (ad.nclSum > 0 || ad.compSum > 0) ? (ad.tpeSum / 4) * 150 : 0;
 
             const total = Math.round(pcadecScore + compScore + cliScore + timeScore);
@@ -702,7 +888,6 @@
                 if (e.target === this) $('#re-modal-overlay').removeClass('open');
             });
 
-            // Delegação unificada para as abas e botão de copiar da Torre S.A.D.
             $('#re-modal-box').on('click', '.re-tab-btn', (e) => {
                 currentSADTab = $(e.target).data('tab');
                 $('.re-tab-btn').removeClass('active');
@@ -739,6 +924,7 @@
 
             const raw = ad && ad.rawRows && ad.rawRows[0] ? ad.rawRows[0] : {};
             const tipS = ad ? ad.tipS : history.tipS;
+            const dt = ad?.digiteamInfo || null;
             const title = `Detalhes da Ocorrência — ${tipS} ${sn}`;
 
             let clisLabel = ad ? ad.nclSum : 0;
@@ -758,6 +944,7 @@
                 { label: 'Tipo de Serviço', value: tipS },
                 { label: 'Status Atual', value: statusText },
                 { label: 'Equipe / Veículo', value: numV },
+                { label: 'Status Digiteam (Tempo Real)', value: dt ? `${dt.status}${dt.codigos ? ' • Cód: ' + dt.codigos : ''}` : 'Não localizada no Gantt' },
                 { label: 'Clientes Interrompidos (Total)', value: clisLabel },
                 { label: 'Tempo de Pendência (Máx)', value: `${ad ? ad.tpeSum : 0}h` },
                 { label: 'CHI Acumulado', value: ad ? ad.chiSum : (history?.currentSnapshot?.chiSum || 0) },
@@ -772,13 +959,21 @@
                 { label: 'Gerência / Regional', value: `${DataUtils.translateGerencia(raw.ger)} / ${raw.reg || 'N/A'}` },
                 { label: 'Polo / Subpolo', value: `${raw.pol || pol} / ${raw.sbp || 'N/A'}` },
                 { label: 'Município / Cód. Local', value: `${mun} (${loc})` },
-                { label: 'Conjunto ANEEL', value: `${raw.cjt || 'N/A'} (Cli: ${raw.qcj || 0} | Lim: ${raw.mcj || 0})` },
-                { label: 'Tipo de Mercado / Sede Mun.', value: `${raw.tpm === 'U' ? 'Urbano' : 'Rural'} / Sede: ${raw.sdm == '1' ? 'Sim' : 'Não'}` }
+                { label: 'Conjunto ANEEL', value: `${raw.cjt || 'N/A'} (Cli: ${raw.qcj || 0} | Lim: ${raw.mcj || 0})` }
             ];
 
             let html = `<div class="re-details-grid">`;
             fields.forEach(f => { html += `<div class="re-detail-item"><div class="re-detail-label">${f.label}</div><div class="re-detail-value">${f.value}</div></div>`; });
             html += `</div>`;
+
+            // Se for Manobra Mãe com MAs filhas no Digiteam, lista as MAs filhas
+            if (dt && dt.source === 'MANOBRA_MAE' && dt.filhos && dt.filhos.length > 0) {
+                html += `<h4 style="margin: 14px 0 8px 0; font-size: 13px; text-transform: uppercase; color: #2dd4bf;">⚡ Manobras Filhas no Digiteam (${dt.filhos.length})</h4>
+                    <table class="table table-bordered" style="background: #18191a; color: #e4e6eb; font-size: 12px; width: 100%;">
+                        <thead><tr style="background: #2f3031;"><th>OS Filha</th><th>Tipo</th><th>Equipe</th><th>Status Gantt</th><th>Códigos</th></tr></thead>
+                        <tbody>${dt.filhos.map(f => `<tr><td>${f.OS}</td><td>${f.Tipo || '-'}</td><td><strong>${f.Equipe || '-'}</strong></td><td>${f.Status_Gantt || '-'}</td><td>${f.Codigos || '-'}</td></tr>`).join('')}</tbody>
+                    </table>`;
+            }
 
             if (ad && ad.rawRows && ad.rawRows.length > 1) {
                 html += `<h4 style="margin: 14px 0 8px 0; font-size: 13px; text-transform: uppercase; color: var(--re-text-secondary);">Trechos / Linhas Agregadas (${ad.rawRows.length} registros)</h4>
@@ -806,12 +1001,10 @@
         showDailyHistoryModal() {
             const history = StorageManager.getDailyHistory();
             const entries = Object.values(history.services);
-
             if (entries.length === 0) {
                 this.open('Histórico Diário', `<p style="color: var(--re-text-secondary); margin: 0;">Nenhuma ocorrência crítica registrada hoje.</p>`);
                 return;
             }
-
             let html = `<div style="display: flex; flex-direction: column; gap: 12px;">
                 ${entries.map(item => `
                     <div style="background: var(--re-bg-base); border: 1px solid var(--re-border); border-radius: 6px; padding: 12px;">
@@ -829,149 +1022,88 @@
         showConjuntosModal() {
             try {
                 const cjtStats = {};
-
                 Object.keys(PcadecManager.limitsByCjt).forEach(sigla => {
                     cjtStats[sigla] = {
-                        sigla: sigla,
-                        limitAnual: PcadecManager.limitsByCjt[sigla],
-                        dailyBudget: PcadecManager.getDailyBudget(sigla),
-                        currentChi: 0,
-                        servicesCount: 0
+                        sigla, limitAnual: PcadecManager.limitsByCjt[sigla],
+                        dailyBudget: PcadecManager.getDailyBudget(sigla), currentChi: 0, servicesCount: 0
                     };
                 });
-
                 Object.values(globalAggregatedMap).forEach(ad => {
                     if (ad.cjtAneel) {
                         const sigla = String(ad.cjtAneel).split(' ')[0].toUpperCase();
-                        if (cjtStats[sigla]) {
-                            cjtStats[sigla].currentChi += ad.chiSum;
-                            cjtStats[sigla].servicesCount++;
-                        } else {
-                            cjtStats[sigla] = {
-                                sigla: sigla,
-                                limitAnual: 0,
-                                dailyBudget: 0,
-                                currentChi: ad.chiSum,
-                                servicesCount: 1
-                            };
-                        }
+                        if (cjtStats[sigla]) { cjtStats[sigla].currentChi += ad.chiSum; cjtStats[sigla].servicesCount++; }
+                        else { cjtStats[sigla] = { sigla, limitAnual: 0, dailyBudget: 0, currentChi: ad.chiSum, servicesCount: 1 }; }
                     }
                 });
-
                 const entries = Object.values(cjtStats).sort((a, b) => {
-                    // Trata conjuntos estourados no topo
                     const aBusted = a.limitAnual <= 0 ? 1 : 0;
                     const bBusted = b.limitAnual <= 0 ? 1 : 0;
                     if (aBusted !== bBusted) return bBusted - aBusted;
-
                     const aPct = a.dailyBudget > 0 ? (a.currentChi / Math.max(1, a.dailyBudget)) : (a.currentChi > 0 ? 999 : 0);
                     const bPct = b.dailyBudget > 0 ? (b.currentChi / Math.max(1, b.dailyBudget)) : (b.currentChi > 0 ? 999 : 0);
                     return bPct - aPct;
                 });
 
                 let html = `<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; padding: 10px;">`;
-
-                if (entries.length === 0) {
-                    html += `<p style="color: var(--re-text-secondary);">Nenhum dado de Conjunto disponível. Verifique se a planilha PCADEC está configurada corretamente.</p>`;
-                }
+                if (entries.length === 0) html += `<p style="color: var(--re-text-secondary);">Nenhum dado de Conjunto disponível.</p>`;
 
                 entries.forEach(c => {
-                    let percentLabel = '';
-                    let percentNum = 0;
-                    let isBusted = c.limitAnual <= 0;
+                    let percentLabel = '', percentNum = 0, isBusted = c.limitAnual <= 0;
+                    if (isBusted) { percentLabel = 'ESTOURADO'; percentNum = 999; }
+                    else if (c.dailyBudget > 0) { percentNum = Math.round((c.currentChi / Math.max(1, c.dailyBudget)) * 100); percentLabel = percentNum + '% Diário'; }
+                    else { percentNum = c.currentChi > 0 ? 999 : 0; percentLabel = c.currentChi > 0 ? '>100% Diário' : '0% Diário'; }
 
-                    if (isBusted) {
-                        percentLabel = 'ESTOURADO';
-                        percentNum = 999;
-                    } else if (c.dailyBudget > 0) {
-                        percentNum = Math.round((c.currentChi / Math.max(1, c.dailyBudget)) * 100);
-                        percentLabel = percentNum + '% Diário';
-                    } else {
-                        percentNum = c.currentChi > 0 ? 999 : 0;
-                        percentLabel = c.currentChi > 0 ? '>100% Diário' : '0% Diário';
-                    }
-
-                    let borderColor = '#9ca3af';
-                    let percentColor = '#9ca3af';
-                    let bgPercent = 'rgba(255,255,255,0.05)';
-
-                    if (isBusted || percentNum >= 100) {
-                        borderColor = '#ef4444';
-                        percentColor = '#fecaca';
-                        bgPercent = '#7f1d1d';
-                    } else if (percentNum >= 50) {
-                        borderColor = '#f97316';
-                        percentColor = '#fed7aa';
-                        bgPercent = '#7c2d12';
-                    } else if (percentNum > 0) {
-                        borderColor = '#eab308';
-                        percentColor = '#fef08a';
-                        bgPercent = '#713f12';
-                    }
+                    let borderColor = '#9ca3af', percentColor = '#9ca3af', bgPercent = 'rgba(255,255,255,0.05)';
+                    if (isBusted || percentNum >= 100) { borderColor = '#ef4444'; percentColor = '#fecaca'; bgPercent = '#7f1d1d'; }
+                    else if (percentNum >= 50) { borderColor = '#f97316'; percentColor = '#fed7aa'; bgPercent = '#7c2d12'; }
+                    else if (percentNum > 0) { borderColor = '#eab308'; percentColor = '#fef08a'; bgPercent = '#713f12'; }
 
                     html += `
-                        <div style="background: var(--re-bg-base); border: 1px solid var(--re-border); border-left: 4px solid ${borderColor}; border-radius: 6px; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
+                        <div style="background: var(--re-bg-base); border: 1px solid var(--re-border); border-left: 4px solid ${borderColor}; border-radius: 6px; padding: 14px; display: flex; flex-direction: column; gap: 8px;">
                             <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 8px;">
                                 <strong style="font-size: 16px; color: #fff;">${c.sigla}</strong>
                                 <span style="font-weight: bold; font-size: 12px; color: ${percentColor}; background: ${bgPercent}; padding: 3px 6px; border-radius: 4px;">${percentLabel}</span>
                             </div>
-                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);">
-                                <span>Orçamento Diário:</span>
-                                <strong style="color: #e4e6eb;">${isBusted ? '0' : Math.round(c.dailyBudget).toLocaleString('pt-BR')} CHI</strong>
-                            </div>
-                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);">
-                                <span>CHI na Tela (Hoje):</span>
-                                <strong style="color: #e4e6eb;">${c.currentChi.toLocaleString('pt-BR')} CHI</strong>
-                            </div>
-                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);">
-                                <span>Serviços Ativos:</span>
-                                <strong style="color: #e4e6eb;">${c.servicesCount}</strong>
-                            </div>
-                            <div style="display: flex; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.3); margin-top: 4px; padding-top: 6px; border-top: 1px dashed rgba(255,255,255,0.1);">
-                                <span>Limite Rest. Anual (Planilha):</span>
-                                <span>${isBusted ? 'ESTOURADO' : Math.round(c.limitAnual).toLocaleString('pt-BR')}</span>
-                            </div>
+                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);"><span>Orçamento Diário:</span><strong style="color: #e4e6eb;">${isBusted ? '0' : Math.round(c.dailyBudget).toLocaleString('pt-BR')} CHI</strong></div>
+                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);"><span>CHI na Tela (Hoje):</span><strong style="color: #e4e6eb;">${c.currentChi.toLocaleString('pt-BR')} CHI</strong></div>
+                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--re-text-secondary);"><span>Serviços Ativos:</span><strong style="color: #e4e6eb;">${c.servicesCount}</strong></div>
+                            <div style="display: flex; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.3); margin-top: 4px; padding-top: 6px; border-top: 1px dashed rgba(255,255,255,0.1);"><span>Limite Rest. Anual:</span><span>${isBusted ? 'ESTOURADO' : Math.round(c.limitAnual).toLocaleString('pt-BR')}</span></div>
                         </div>
                     `;
                 });
-
                 html += `</div>`;
                 this.open('Visão Geral dos Conjuntos ANEEL (PCADEC)', html, '', true);
             } catch(err) {
-                this.open('Erro', `<p style="color:#ef4444;">Ocorreu um erro ao carregar os conjuntos: ${err.message}</p>`);
+                this.open('Erro', `<p style="color:#ef4444;">Erro ao carregar conjuntos: ${err.message}</p>`);
             }
         },
 
         renderTowerContent() {
             try {
-                const settings = StorageManager.getSettings();
-                const limits = settings.limits || DEFAULT_CONFIG.limits;
                 const groups = { 'PENDENTES': [] };
-
                 Object.values(globalAggregatedMap).forEach(ad => {
                     if (ad.poloGroup !== currentSADTab) return;
-
-                    let eq = (ad.numV || 'Nenhuma').trim().toUpperCase();
-                    if (eq === 'NENHUMA' || eq === '') eq = 'PENDENTES';
-
-                    if (!groups[eq]) groups[eq] = [];
-                    groups[eq].push(ad);
-                });
-
-                let html = `<div id="re-tower-grid">`;
-
-                if (groups['PENDENTES'].length > 0) html += this.buildTowerColumn('🔴 PENDENTES', groups['PENDENTES']);
-
-                Object.keys(groups).sort().forEach(eq => {
-                    if (eq !== 'PENDENTES' && groups[eq].length > 0) {
-                        html += this.buildTowerColumn(`EQUIPE ${eq}`, groups[eq]);
+                    // Usa a primeira equipe (se vier do Digiteam como "5858, 6259", aloca em cada equipe)
+                    const rawEq = String(ad.numV || 'Nenhuma').trim().toUpperCase();
+                    if (rawEq === 'NENHUMA' || rawEq === '') {
+                        groups['PENDENTES'].push(ad);
+                    } else {
+                        const eqList = rawEq.split(',').map(s => s.trim()).filter(Boolean);
+                        eqList.forEach(eq => {
+                            if (!groups[eq]) groups[eq] = [];
+                            groups[eq].push(ad);
+                        });
                     }
                 });
 
+                let html = `<div id="re-tower-grid">`;
+                if (groups['PENDENTES'].length > 0) html += this.buildTowerColumn('🔴 PENDENTES', groups['PENDENTES']);
+                Object.keys(groups).sort().forEach(eq => {
+                    if (eq !== 'PENDENTES' && groups[eq].length > 0) html += this.buildTowerColumn(`EQUIPE ${eq}`, groups[eq]);
+                });
                 html += `</div>`;
                 return html;
             } catch(err) {
-                console.error("Erro na Torre:", err);
                 return `<div style="padding:20px; color:#ef4444;">Erro ao processar a torre: ${err.message}</div>`;
             }
         },
@@ -982,7 +1114,6 @@
                     <button class="re-tab-btn ${currentSADTab === 'SJ' ? 'active' : ''}" data-tab="SJ">SÃO JOÃO</button>
                     <button class="re-tab-btn ${currentSADTab === 'LF' ? 'active' : ''}" data-tab="LF">LAFAIETE</button>
                 </div>`;
-
             this.open(titleHtml, this.renderTowerContent(), '', true);
         },
 
@@ -993,7 +1124,11 @@
 
             items.forEach((it, idx) => {
                 copyData.push({ tipS: it.tipS, sn: it.nmb });
-                let borderClass = it.score >= 500 ? 'critical-score' : (it.score >= 200 ? 'high-score' : 'medium-score');
+                const isDoneDt = it.digiteamInfo?.isDoneInDigiteam;
+                let borderClass = isDoneDt ? 'done-dt' : (it.score >= 500 ? 'critical-score' : (it.score >= 200 ? 'high-score' : 'medium-score'));
+                const dtPill = isDoneDt
+                    ? `<span class="re-metric-pill" style="background:#dcfce7; color:#166534; border-color:#86efac;">✅ ${it.digiteamInfo.status.toUpperCase()} (DT)</span>`
+                    : (it.digiteamInfo ? `<span class="re-metric-pill" style="background:#ccfbf1; color:#0f766e; border-color:#5eead4;">⚡ ${it.digiteamInfo.status}</span>` : '');
                 bodyHtml += `
                     <div class="re-tower-item ${borderClass}">
                         <div class="re-tower-item-header">
@@ -1001,6 +1136,7 @@
                             <span class="re-tower-item-score">${it.score} pts</span>
                         </div>
                         <div class="re-tower-item-pills">
+                            ${dtPill}
                             <span class="re-metric-pill">[PCADEC ${it.pcadecLabel}]</span>
                             <span class="re-metric-pill">[R$ ${DataUtils.formatCurrency(it.compSum)}]</span>
                             <span class="re-metric-pill">[${it.nclSum} CLI]</span>
@@ -1013,9 +1149,7 @@
             const encodedData = encodeURIComponent(JSON.stringify(copyData));
             return `
                 <div class="re-tower-col">
-                    <div class="re-tower-col-header">
-                        <span>${colName} (${items.length})</span>
-                    </div>
+                    <div class="re-tower-col-header"><span>${colName} (${items.length})</span></div>
                     <div class="re-tower-col-body">${bodyHtml}</div>
                     <div style="padding: 10px; border-top: 1px solid var(--re-border); background: var(--re-bg-base); border-radius: 0 0 6px 6px;">
                         <button type="button" class="copy-button re-btn-copy-route" data-eq="${colName}" data-items="${encodedData}" style="width: 100%;">COPIAR ROTA</button>
@@ -1027,39 +1161,29 @@
         showSettingsModal() {
             const s = StorageManager.getSettings();
             const getValStr = (val) => val !== null && val !== undefined ? val : '';
-
             const html = `
                 <div style="display:flex; gap: 20px;">
                     <div style="flex:1;">
-                        <h4 style="margin-top:0; color:var(--re-accent-blue);">Limites e Alarmes (Deixe vazio para desativar o campo)</h4>
-
+                        <h4 style="margin-top:0; color:var(--re-accent-blue);">Limites e Alarmes</h4>
                         <table class="re-settings-table">
-                            <thead>
-                                <tr>
-                                    <th style="text-align:left;">Nível / Faixa</th>
-                                    <th>Clientes (Qtd)</th>
-                                    <th>Comp. (R$)</th>
-                                    <th>PCADEC (%)</th>
-                                    <th>Ativo</th>
-                                </tr>
-                            </thead>
+                            <thead><tr><th style="text-align:left;">Nível</th><th>Clientes</th><th>Comp. (R$)</th><th>PCADEC (%)</th><th>Ativo</th></tr></thead>
                             <tbody>
                                 <tr>
-                                    <td style="text-align:left;"><span style="background:#7f1d1d; color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #ef4444;">CRÍTICO (VERMELHO)</span></td>
+                                    <td style="text-align:left;"><span style="background:#7f1d1d; color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #ef4444;">CRÍTICO</span></td>
                                     <td><input type="number" id="cfg-crit-cli" class="re-form-input" value="${getValStr(s.limits.critical.clients)}"></td>
                                     <td><input type="number" id="cfg-crit-comp" class="re-form-input" value="${getValStr(s.limits.critical.comp)}"></td>
                                     <td><input type="number" id="cfg-crit-pcadec" class="re-form-input" value="${getValStr(s.limits.critical.pcadec)}"></td>
                                     <td><label class="re-switch"><input type="checkbox" id="cfg-crit-en" ${s.limits.critical.enabled ? 'checked' : ''}><span class="re-slider"></span></label></td>
                                 </tr>
                                 <tr>
-                                    <td style="text-align:left;"><span style="background:#2e1d0f; color:#fed7aa; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #f97316;">MÉDIO (LARANJA)</span></td>
+                                    <td style="text-align:left;"><span style="background:#2e1d0f; color:#fed7aa; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #f97316;">MÉDIO</span></td>
                                     <td><input type="number" id="cfg-med-cli" class="re-form-input" value="${getValStr(s.limits.medium.clients)}"></td>
                                     <td><input type="number" id="cfg-med-comp" class="re-form-input" value="${getValStr(s.limits.medium.comp)}"></td>
                                     <td><input type="number" id="cfg-med-pcadec" class="re-form-input" value="${getValStr(s.limits.medium.pcadec)}"></td>
                                     <td><label class="re-switch"><input type="checkbox" id="cfg-med-en" ${s.limits.medium.enabled ? 'checked' : ''}><span class="re-slider"></span></label></td>
                                 </tr>
                                 <tr>
-                                    <td style="text-align:left;"><span style="background:#2b2611; color:#fef08a; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #eab308;">BAIXO (AMARELO)</span></td>
+                                    <td style="text-align:left;"><span style="background:#2b2611; color:#fef08a; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:bold; border-left: 4px solid #eab308;">BAIXO</span></td>
                                     <td><input type="number" id="cfg-low-cli" class="re-form-input" value="${getValStr(s.limits.low.clients)}"></td>
                                     <td><input type="number" id="cfg-low-comp" class="re-form-input" value="${getValStr(s.limits.low.comp)}"></td>
                                     <td><input type="number" id="cfg-low-pcadec" class="re-form-input" value="${getValStr(s.limits.low.pcadec)}"></td>
@@ -1069,18 +1193,11 @@
                         </table>
                     </div>
                     <div style="flex:0.6;">
-                        <h4 style="margin-top:0; color:var(--re-accent-blue);">S.A.D. e PCADEC</h4>
+                        <h4 style="margin-top:0; color:var(--re-accent-blue);">Integração & PCADEC</h4>
                         <div class="re-form-group re-form-group-col">
-                            <p style="font-size:12px; color:var(--re-text-secondary); margin:0;">
-                                O Painel lê automaticamente a aba do PCADEC publicada na web.<br>
-                                A URL está fixa no código do script por segurança.<br>
-                                A <strong>Data do BI</strong> deve ser inserida em uma coluna <code>Data BI</code> na planilha (Formato DD/MM/YYYY).
-                            </p>
-                            <p style="font-size:12px; color:var(--re-accent-blue); margin-top:5px; font-weight:600;">
-                                Status: ${Object.keys(PcadecManager.limitsByCjt).length} limites carregados na memória.
-                            </p>
+                            <p style="font-size:12px; color:#2dd4bf; margin:0; font-weight:600;">${DigiteamBridge.statusLabel}</p>
+                            <p style="font-size:12px; color:var(--re-accent-blue); margin:4px 0 0; font-weight:600;">PCADEC: ${Object.keys(PcadecManager.limitsByCjt).length} conjuntos carregados.</p>
                         </div>
-
                         <h4 style="margin-top:20px; color:var(--re-accent-blue);">Som</h4>
                         <div class="re-form-group">
                             <label for="re-cfg-en-sound">Ativar Alarme</label>
@@ -1095,56 +1212,30 @@
                         </div>
                     </div>
                 </div>
-
                 <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
                     <button type="button" id="re-cfg-reset" class="re-btn">Restaurar Padrão</button>
                     <button type="button" id="re-cfg-save" class="copy-button" style="height: 38px; padding: 0 18px !important;">Salvar Configurações</button>
                 </div>
             `;
-
             this.open('Configurações', html);
 
             $('#re-cfg-vol').off('input').on('input', function() { $('#vol-val-display').text(Math.round(this.value * 100)); });
-            $('#re-cfg-test-sound').off('click').on('click', () => {
-                AlarmSystem.updateVolume($('#re-cfg-vol').val());
-                AlarmSystem.testSound();
-            });
-
+            $('#re-cfg-test-sound').off('click').on('click', () => { AlarmSystem.updateVolume($('#re-cfg-vol').val()); AlarmSystem.testSound(); });
             $('#re-cfg-reset').off('click').on('click', () => {
                 localStorage.removeItem(StorageManager.KEYS.USER_SETTINGS);
                 $('#re-modal-overlay').removeClass('open');
                 if ($.fn.DataTable) $('#tabela-de-dados-clientes').DataTable().draw(false);
             });
-
             $('#re-cfg-save').off('click').on('click', () => {
                 const current = StorageManager.getSettings();
                 const getLimitVal = (id) => { const v = parseFloat($(id).val()); return isNaN(v) ? null : v; };
-
-                current.limits.critical = {
-                    clients: getLimitVal('#cfg-crit-cli'),
-                    comp: getLimitVal('#cfg-crit-comp'),
-                    pcadec: getLimitVal('#cfg-crit-pcadec'),
-                    enabled: $('#cfg-crit-en').is(':checked')
-                };
-                current.limits.medium = {
-                    clients: getLimitVal('#cfg-med-cli'),
-                    comp: getLimitVal('#cfg-med-comp'),
-                    pcadec: getLimitVal('#cfg-med-pcadec'),
-                    enabled: $('#cfg-med-en').is(':checked')
-                };
-                current.limits.low = {
-                    clients: getLimitVal('#cfg-low-cli'),
-                    comp: getLimitVal('#cfg-low-comp'),
-                    pcadec: getLimitVal('#cfg-low-pcadec'),
-                    enabled: $('#cfg-low-en').is(':checked')
-                };
-
+                current.limits.critical = { clients: getLimitVal('#cfg-crit-cli'), comp: getLimitVal('#cfg-crit-comp'), pcadec: getLimitVal('#cfg-crit-pcadec'), enabled: $('#cfg-crit-en').is(':checked') };
+                current.limits.medium = { clients: getLimitVal('#cfg-med-cli'), comp: getLimitVal('#cfg-med-comp'), pcadec: getLimitVal('#cfg-med-pcadec'), enabled: $('#cfg-med-en').is(':checked') };
+                current.limits.low = { clients: getLimitVal('#cfg-low-cli'), comp: getLimitVal('#cfg-low-comp'), pcadec: getLimitVal('#cfg-low-pcadec'), enabled: $('#cfg-low-en').is(':checked') };
                 current.enableSound = $('#re-cfg-en-sound').is(':checked');
                 current.alarmVolume = Math.max(0, Math.min(1, parseFloat($('#re-cfg-vol').val()) || 1.0));
-
                 StorageManager.saveSettings(current);
                 AlarmSystem.updateVolume(current.alarmVolume);
-
                 $('#re-modal-overlay').removeClass('open');
                 if ($.fn.DataTable) $('#tabela-de-dados-clientes').DataTable().draw(false);
             });
@@ -1174,7 +1265,6 @@
         const $newNavContainer = $(`
             <div id="re-navbar-container">
                 <div class="re-nav-left" id="re-nav-left">
-                    <!-- dtButtons here -->
                     <button type="button" id="re-btn-tower" class="re-btn re-btn-primary" title="Abrir Torre de Despacho (SAD)"><i class="fa fa-tasks"></i> Torre S.A.D.</button>
                     <button type="button" id="re-btn-conjuntos" class="re-btn re-btn-primary" style="background-color: #0d9488 !important; border-color: #0f766e !important;" title="Visão Geral PCADEC"><i class="fa fa-bolt"></i> Conjuntos</button>
                     <div class="re-polo-group" title="Ativar/Desativar alarmes sonoros e visuais por Polo">
@@ -1195,12 +1285,12 @@
         `);
 
         $newNavContainer.find('#re-nav-left').prepend($dtButtons);
-        $newNavContainer.find('#re-status-bar').append($('#dvStatus'), $('#dvAtualizacao'));
+        $newNavContainer.find('#re-status-bar').append($('#dvStatus'), $('#dvAtualizacao'), $(`<span id="re-digiteam-status">${DigiteamBridge.statusLabel}</span>`));
         $newNavContainer.find('#re-nav-right').append($filterInput);
         $nav.empty().append($newNavContainer);
 
         if (!$('#re-alerts-wrapper').length) {
-            const $alertsWrapper = $(`
+            $nav.after(`
                 <div id="re-alerts-wrapper">
                     <div id="output-area-1" class="re-alert-section"></div>
                     <div id="output-area-2" class="re-alert-section"></div>
@@ -1208,7 +1298,6 @@
                     <div id="re-normal-status" class="re-normal-banner" style="display: none;"></div>
                 </div>
             `);
-            $nav.after($alertsWrapper);
         }
 
         if (!$('#re-cards-section').length) {
@@ -1218,7 +1307,6 @@
             else $('#tabela-de-dados-clientes').closest('.row').after($cardsSection);
         }
 
-        // BINDING DIRETO DE EVENTOS PARA BOTÕES DO NAVBAR
         $('#re-btn-tower').on('click', () => ModalManager.showTowerModal());
         $('#re-btn-conjuntos').on('click', () => ModalManager.showConjuntosModal());
         $('#re-btn-history').on('click', () => ModalManager.showDailyHistoryModal());
@@ -1227,6 +1315,7 @@
         $('#re-btn-refresh').on('click', function() {
             const $icon = $(this).find('i');
             $icon.addClass('fa-spin');
+            DigiteamBridge.fetchLiveGantt();
             table.ajax.reload(() => setTimeout(() => $icon.removeClass('fa-spin'), 400), false);
         });
 
@@ -1236,7 +1325,6 @@
             table.draw(false);
         });
 
-        // DELEGAÇÃO PARA BOTÕES DINÂMICOS DA PÁGINA
         $(document).off('click', '.ack-btn').on('click', '.ack-btn', function() {
             StorageManager.acknowledgeAlarm($(this).attr('data-sn'));
             table.draw(false);
@@ -1268,22 +1356,34 @@
 
     function createStructuredAlertRow(ad, levelClass, showAckButton) {
         const compFormatado = DataUtils.formatCurrency(ad.compSum);
-        const leftControlHtml = showAckButton
+        const dt = ad.digiteamInfo;
+        const isDoneDt = Boolean(dt && dt.isDoneInDigiteam);
+        const finalClass = isDoneDt ? `${levelClass} level-done-dt` : levelClass;
+
+        const leftControlHtml = showAckButton && !isDoneDt
             ? `<button type="button" class="ack-btn" data-sn="${ad.nmb}">OK</button>`
-            : `<span class="re-ack-status">${levelClass.includes('critical') ? 'VISTO' : (levelClass.includes('medium') ? 'MÉDIO' : 'BAIXO')}</span>`;
+            : `<span class="re-ack-status">${isDoneDt ? 'DIGITEAM' : (levelClass.includes('critical') ? 'VISTO' : (levelClass.includes('medium') ? 'MÉDIO' : 'BAIXO'))}</span>`;
 
         let pcadecTag = '';
         if (ad.pcadecLabel === 'ESTOURADO') {
-             pcadecTag = `<span class="re-polo-badge" style="background:#991b1b; color:#fee2e2; border: 1px solid #ef4444; font-weight:700; letter-spacing: 0.5px;">PCADEC ESTOURADO ${ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0] : ''}</span>`;
+            pcadecTag = `<span class="re-polo-badge" style="background:#991b1b; color:#fee2e2; border: 1px solid #ef4444; font-weight:700;">PCADEC ESTOURADO ${ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0] : ''}</span>`;
         } else if (ad.pcadecPercent >= 100) {
-             pcadecTag = `<span class="re-polo-badge" style="background:#991b1b; color:#fee2e2; border: 1px solid #ef4444; font-weight:700; letter-spacing: 0.5px;">PCADEC +${ad.pcadecPercent}% ${ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0] : ''}</span>`;
+            pcadecTag = `<span class="re-polo-badge" style="background:#991b1b; color:#fee2e2; border: 1px solid #ef4444; font-weight:700;">PCADEC +${ad.pcadecPercent}% ${ad.cjtAneel ? String(ad.cjtAneel).split(' ')[0] : ''}</span>`;
+        }
+
+        let dtBadge = '';
+        if (isDoneDt) {
+            const labelDone = dt.isInconsistency ? 'INCONSISTÊNCIA' : dt.status.toUpperCase();
+            dtBadge = `<span class="re-dt-badge re-dt-done" title="Atualizado em tempo real pelo Digiteam">✅ ${labelDone} NO DIGITEAM (EQ ${dt.equipeLabel || ad.numV})</span>`;
+        } else if (dt && dt.equipeLabel) {
+            dtBadge = `<span class="re-dt-badge re-dt-live" title="Equipe e status lidos em tempo real do Digiteam">⚡ EQ ${dt.equipeLabel} • ${dt.status}</span>`;
         }
 
         return $(`
-            <div class="re-alert-row ${levelClass}">
+            <div class="re-alert-row ${finalClass}">
                 <div class="re-alert-left">
                     ${leftControlHtml}
-                    <div class="re-alert-id"><span class="re-polo-badge">${ad.poloGroup}</span>${pcadecTag}<span>${ad.tipS} ${ad.nmb}</span></div>
+                    <div class="re-alert-id"><span class="re-polo-badge">${ad.poloGroup}</span>${pcadecTag}<span>${ad.tipS} ${ad.nmb}</span>${dtBadge}</div>
                 </div>
                 <div class="re-alert-center">
                     <span class="re-metric-pill"><strong>${ad.nclSum}</strong> CLIENTES</span>
@@ -1320,12 +1420,18 @@
             cardText = `*✅ INFORMATIVO DE NORMALIZAÇÃO ✅*\n\n*Polo:* ${historyEntry.pol}\n*Local:* ${historyEntry.loc} - ${historyEntry.mun}\n*Tipo/Numero:* ${historyEntry.tipS} ${historyEntry.sn}\n*Alimentador:* ${historyEntry.nar}\n*Clientes interrompidos:* ${clisVal}\n*Situacao:* Normalizado / Encerrado\n*Observacao:*`;
         } else {
             const compFormatado = DataUtils.formatCurrency(ad.compSum);
-            if (historyEntry && historyEntry.previousSnapshot) {
+            const isDoneDt = Boolean(ad.digiteamInfo?.isDoneInDigiteam);
+            if (isDoneDt) {
+                wrapperExtraClass = 'is-normalized';
+                badgeText = `✅ ${ad.digiteamInfo.status.toUpperCase()} NO DIGITEAM`;
+                badgeClass = 'badge-norm';
+            } else if (historyEntry && historyEntry.previousSnapshot) {
                 wrapperExtraClass = 'is-updated';
                 badgeText = historyEntry.lastChangeBadge || 'ATUALIZADO';
                 badgeClass = 'badge-update';
             }
-            cardText = `*❗ INFORMATIVO EMERGENCIAL ❗*\n\n*Polo:* ${ad.pol}\n*Local:* ${ad.loc} - ${ad.mun}\n*Tipo/Numero:* ${ad.tipS} ${ad.nmb}\n*Alimentador:* ${ad.nar}\n*Clientes interrompidos:* ${clisVal}\n*Compensacao Financeira:* R$ ${compFormatado}\n*Equipe:* ${ad.numV}\n*Situacao:* ${ad.statusText}\n*Observacao:*`;
+            const obsExtra = isDoneDt && ad.digiteamInfo.codigos ? ` Concluída no Digiteam (Cód: ${ad.digiteamInfo.codigos})` : '';
+            cardText = `*❗ INFORMATIVO EMERGENCIAL ❗*\n\n*Polo:* ${ad.pol}\n*Local:* ${ad.loc} - ${ad.mun}\n*Tipo/Numero:* ${ad.tipS} ${ad.nmb}\n*Alimentador:* ${ad.nar}\n*Clientes interrompidos:* ${clisVal}\n*Compensacao Financeira:* R$ ${compFormatado}\n*Equipe:* ${ad.numV}\n*Situacao:* ${ad.statusText}\n*Observacao:*${obsExtra}`;
         }
 
         const sn = isNormalizedCard ? historyEntry.sn : ad.nmb;
@@ -1342,6 +1448,22 @@
 
         $wrapper.append($topBar, $pre, $footer);
         return $wrapper;
+    }
+
+    function enrichWithDigiteam(ad) {
+        const isManobra = ad.tipS === 'MA' || ad.rawRows?.some(r => String(r.tag || '').toUpperCase() === 'M');
+        const dt = DigiteamBridge.resolve(ad.nmb, isManobra);
+        if (!dt) return ad;
+
+        ad.digiteamInfo = dt;
+        const semEquipe = !ad.numV || ad.numV === 'Nenhuma';
+        if (dt.equipeLabel && (semEquipe || isManobra)) {
+            ad.numV = dt.equipeLabel;
+        }
+        if (dt.status && (isManobra || dt.isDoneInDigiteam || ad.statusText === 'Pendente' || ad.statusText === 'Designado')) {
+            ad.statusText = dt.status;
+        }
+        return ad;
     }
 
     function processTableDraw(table) {
@@ -1386,6 +1508,9 @@
                 visibleAggregatedMap[sn].rawRows.push(r);
             }
         });
+
+        // Enriquece visíveis com dados do Digiteam (Manobra Mãe + Status + Baixa Instantânea)
+        Object.values(visibleAggregatedMap).forEach(ad => enrichWithDigiteam(ad));
         globalAggregatedMap = visibleAggregatedMap;
 
         const trueAggregatedMap = {};
@@ -1395,7 +1520,6 @@
             if (!sn) return;
             const polRaw = r.rag || r.pol || 'N/A';
             const poloGroup = DataUtils.identifyPoloGroup(polRaw);
-
             if (poloGroup !== 'SJ' && poloGroup !== 'LF') return;
 
             const ncl = parseInt(r.ncl, 10) || 0;
@@ -1408,7 +1532,7 @@
                     nmb: sn, nclSum: ncl, compSum: comp, chiSum: chi, tpeSum: tpe,
                     tipS: (r.tip === '' || r.tag === 'M' || String(r.tip).startsWith('MA')) ? 'MA' : r.tip,
                     nar: r.nar || 'N/A', statusText: DataUtils.translateStatus(r.sta), numV: r.nve || 'Nenhuma',
-                    mun: r.nmu || 'N/A', pol: polRaw, poloGroup: poloGroup, loc: r.cdl || 'N/A', cjtAneel: r.cjt || ''
+                    mun: r.nmu || 'N/A', pol: polRaw, poloGroup: poloGroup, loc: r.cdl || 'N/A', cjtAneel: r.cjt || '', rawRows: [r]
                 };
             } else {
                 trueAggregatedMap[sn].nclSum += ncl;
@@ -1417,8 +1541,8 @@
                 if (tpe > trueAggregatedMap[sn].tpeSum) trueAggregatedMap[sn].tpeSum = tpe;
             }
         });
+        Object.values(trueAggregatedMap).forEach(ad => enrichWithDigiteam(ad));
 
-        // Aplica o Score e ordena pela pontuação de perigo
         const servicesArray = Object.values(visibleAggregatedMap);
         servicesArray.forEach(ad => {
             const scoreData = DataUtils.calculateScore(ad, limits);
@@ -1428,7 +1552,6 @@
         });
 
         const sortedServices = servicesArray.sort((a, b) => b.score - a.score);
-
         const acknowledgedList = StorageManager.getAcknowledgedAlarms();
         const poloFilters = StorageManager.getPoloFilters();
 
@@ -1444,13 +1567,11 @@
                 checkLimit(ad.compSum, limits.critical.comp) ||
                 checkLimit(ad.pcadecPercent, limits.critical.pcadec)
             );
-
             const isMedium = !isCritical && limits.medium.enabled && (
                 checkLimit(ad.nclSum, limits.medium.clients) ||
                 checkLimit(ad.compSum, limits.medium.comp) ||
                 checkLimit(ad.pcadecPercent, limits.medium.pcadec)
             );
-
             const isLow = !isCritical && !isMedium && limits.low.enabled && (
                 checkLimit(ad.nclSum, limits.low.clients) ||
                 checkLimit(ad.compSum, limits.low.comp) ||
@@ -1465,7 +1586,8 @@
                 visibleCriticals[ad.nmb] = ad;
                 totalAlertsRendered++;
                 const isAck = acknowledgedList.includes(ad.nmb);
-                if (alarmEnabled && !isAck) {
+                const isDoneDt = Boolean(ad.digiteamInfo?.isDoneInDigiteam);
+                if (alarmEnabled && !isAck && !isDoneDt) {
                     shouldPlayAlarm = true;
                     $areaCrit.append(createStructuredAlertRow(ad, 'level-critical-unack', true));
                 } else {
@@ -1500,22 +1622,54 @@
         if (shouldPlayAlarm) AlarmSystem.trigger();
         else AlarmSystem.stop();
 
-        if (settings.showLocalityCodeInTable) {
-            let nmuColIdx = -1;
-            table.columns().every(function(idx) {
-                if (typeof this.dataSrc === 'function' && this.dataSrc() === 'nmu') nmuColIdx = idx;
-            });
-            if (nmuColIdx !== -1) {
-                table.rows({ search: 'applied' }).every(function() {
-                    const rowData = this.data();
-                    const cellNode = table.cell(this.index(), nmuColIdx).node();
-                    if (cellNode && rowData) $(cellNode).text(rowData.cdl || rowData.nmu || 'N/A');
-                });
+        // Atualiza células da tabela (Localidade + Equipe/Status vindos do Digiteam)
+        let nmuColIdx = -1, nveColIdx = -1, staColIdx = -1;
+        table.columns().every(function(idx) {
+            const field = typeof this.dataSrc === 'function' ? this.dataSrc() : '';
+            if (field === 'nmu') nmuColIdx = idx;
+            if (field === 'nve') nveColIdx = idx;
+            if (field === 'sta') staColIdx = idx;
+        });
+
+        table.rows({ search: 'applied' }).every(function() {
+            const rowData = this.data();
+            if (!rowData) return;
+            const sn = String(rowData.nmb || '').trim();
+            const ad = visibleAggregatedMap[sn];
+
+            if (settings.showLocalityCodeInTable && nmuColIdx !== -1) {
+                const cellNode = table.cell(this.index(), nmuColIdx).node();
+                if (cellNode) $(cellNode).text(rowData.cdl || rowData.nmu || 'N/A');
             }
-        }
+
+            if (ad && ad.digiteamInfo) {
+                const dt = ad.digiteamInfo;
+                if (nveColIdx !== -1 && dt.equipeLabel && (!rowData.nve || String(rowData.tag).toUpperCase() === 'M')) {
+                    const cellNode = table.cell(this.index(), nveColIdx).node();
+                    if (cellNode) $(cellNode).html(`<span style="color:#0f766e; font-weight:700;" title="Equipe via Digiteam">⚡ ${dt.equipeLabel}</span>`);
+                }
+                if (staColIdx !== -1 && dt.status) {
+                    const cellNode = table.cell(this.index(), staColIdx).node();
+                    if (cellNode) {
+                        if (dt.isDoneInDigiteam) {
+                            $(cellNode).html(`<span style="color:#15803d; font-weight:700;" title="Concluída no Digiteam">✅ ${dt.status}</span>`);
+                        } else if (!rowData.sta || String(rowData.tag).toUpperCase() === 'M') {
+                            $(cellNode).html(`<span style="color:#0f766e; font-weight:600;" title="Status via Digiteam">⚡ ${dt.status}</span>`);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Envia snapshot de ocorrências abertas para o banco (para o Digiteam destacar críticas e buscar MAs)
+        DigiteamBridge.pushLiveOcorrencias(sortedServices, limits, false);
 
         window.dispatchEvent(new CustomEvent('RealEnergy:DataProcessed', {
-            detail: { services: sortedServices, rawJsonRows: allLoadedRows }
+            detail: {
+                services: sortedServices,
+                rawJsonRows: allLoadedRows,
+                equipesDoDia: DigiteamBridge.equipesDoDia
+            }
         }));
     }
 
@@ -1576,6 +1730,11 @@
                     setupNavbarAndContainers(table);
                     applyDynamicColumnConfig(table);
                     setupSessionAndAutoRefresh(table);
+
+                    // Inicializa ponte com Digiteam e redesenha a tela assim que o Live_Gantt chegar
+                    DigiteamBridge.init(() => {
+                        if (isInitialDataLoaded) processTableDraw(table);
+                    });
 
                     $.fn.dataTable.ext.search.push(function(settings, data, dataIndex, rowData) {
                         if (!rowData) return true;
