@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Digiteam - Monitor de Tags, Ramal & Produção US
 // @namespace    http://tampermonkey.net/
-// @version      5.2.0
-// @description  Banco normalizado (janela 3 dias) + Contrato Cemig + Concluída/Inconsistência + Edição Manual GDIS + Filtro Estrito SJ/LF (organizationIdList 2376/2375) + Integração Bidirecional Painel de Bordo ++
+// @version      5.3.0
+// @description  Banco normalizado (janela 3 dias) + Contrato Cemig + Concluída/Inconsistência + Edição Manual GDIS + Filtro Estrito SJ/LF (organizationIdList 2376/2375) + Integração Bidirecional Painel de Bordo ++ + Trava de Irmãos de Manobra (sem aumentar requisições)
 // @match        *://*.digiteam.com.br/views/demand/order-dispatch*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
 // @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/refs/heads/main/digiteam%2B%2B.js
@@ -153,10 +153,15 @@
     const CACHE_KEY_V5 = 'dt_cache_v5_rolling';
     const AUTO_SCAN_BATCH_LIMIT = 6;
     const MAX_EMPTY_CODE_RETRIES = 2;
+    // Trava de irmãos de manobra: mesmo teto de antes (3 buscas/varredura),
+    // só muda a mira. Miss de mãe expira e pode ser tentado de novo depois.
+    const MAE_FETCH_BUDGET = 3;
+    const MAE_MISS_TTL_MS = 30 * 60 * 1000;
 
     const orderTypeCache = new Map();
     const ramalCache = new Map();
     const manobraMaeCache = new Map();
+    const manobraMaeMissCache = new Map(); // OS -> ts da última busca sem mãe
     const teamJourneyCache = new Map();
     const emptyCodeRetries = new Map();
     let usTables = { services: {}, codes: {} };
@@ -209,7 +214,8 @@
                     if (!v.date || v.date >= minDate) ramalCache.set(k, v);
                 });
             }
-            if (raw.manobraMae) Object.entries(raw.manobraMae).forEach(([k, v]) => manobraMaeCache.set(k, v));
+            if (raw.manobraMae) Object.entries(raw.manobraMae).forEach(([k, v]) => { if (v && v !== '-') manobraMaeCache.set(k, v); });
+            if (raw.manobraMaeMiss) Object.entries(raw.manobraMaeMiss).forEach(([k, v]) => manobraMaeMissCache.set(k, Number(v) || 0));
             if (raw.teamJourneys && raw.savedAt === TODAY) {
                 Object.entries(raw.teamJourneys).forEach(([k, v]) => teamJourneyCache.set(k, v));
             }
@@ -228,6 +234,7 @@
                     types: Object.fromEntries([...orderTypeCache.entries()].slice(-2000)),
                     ramal: Object.fromEntries(ramalCache),
                     manobraMae: Object.fromEntries(manobraEntries),
+                    manobraMaeMiss: Object.fromEntries([...manobraMaeMissCache.entries()].slice(-600)),
                     teamJourneys: Object.fromEntries(teamJourneyCache),
                     usTables
                 };
@@ -665,6 +672,11 @@
                                 if (!orderTypeCache.has(os)) orderTypeCache.set(os, tipo);
                             });
                         }
+                        if (data.manobraMae) {
+                            Object.entries(data.manobraMae).forEach(([os, mae]) => {
+                                if (mae && mae !== '-' && !manobraMaeCache.has(os)) manobraMaeCache.set(os, mae);
+                            });
+                        }
                         if (data.orders) {
                             Object.entries(data.orders).forEach(([os, info]) => {
                                 const cur = ramalCache.get(os);
@@ -747,7 +759,8 @@
                     : '';
                 return {
                     os: it.os,
-                    manobraMae: manobraMaeCache.get(it.os) || '',
+                    manobraMae: (manobraMaeCache.get(it.os) && manobraMaeCache.get(it.os) !== '-')
+                        ? manobraMaeCache.get(it.os) : '',
                     tipo: orderTypeCache.get(it.os) || it.tipo || '',
                     equipe: it.equipe,
                     regional: it.regional,
@@ -1365,7 +1378,7 @@
                 if (res.ok && res.data) {
                     harvestTypesFromJSON(res.data, os);
                     const mae = extractManobraMae(res.data);
-                    if (mae) { manobraMaeCache.set(os, mae); persistCaches(); }
+                    if (mae) { manobraMaeCache.set(os, mae); manobraMaeMissCache.delete(os); persistCaches(); }
                 }
             } finally {
                 fetchingSet.delete(os);
@@ -1504,7 +1517,7 @@
             harvestTypesFromJSON(orderJson, osNum);
 
             const mae = extractManobraMae(orderJson);
-            if (mae) manobraMaeCache.set(osNum, mae);
+            if (mae) { manobraMaeCache.set(osNum, mae); manobraMaeMissCache.delete(osNum); }
 
             const orgName = String(orderJson.allocatedOrganization?.name || '').trim();
             const setor = /^CEMIG/i.test(orgName) ? 'COD' : 'CSI';
@@ -1662,23 +1675,57 @@
                 }
             }
 
-            // Consulta sob demanda de Manobra Mãe apenas para MAs abertas (SJ/LF)
+            // Trava de irmãos de manobra (SJ/LF), sem aumentar requisições:
+            // mesmo teto de MAE_FETCH_BUDGET buscas/varredura, mas mirando só
+            // quem pode ser item irmão aberto de uma mãe do Painel.
+            // Uma busca de detalhe traz Tipo + Mãe juntos.
             const hasOpenManobraInPanel = liveOcorrenciasCache.some(o => String(o.Tag || '').toUpperCase() === 'M');
             if (hasOpenManobraInPanel && !rateLimited && !scanAll) {
-                const openMAs = allGanttOrders.filter(it => {
-                    const t = (orderTypeCache.get(it.os) || it.tipo || '').toUpperCase();
-                    const isOpen = it.status !== 'Finalizada' && it.status !== 'Cancelada';
-                    return isOpen && t.startsWith('MA') && !manobraMaeCache.has(it.os);
-                }).slice(0, 3);
+                const isOpenStatus = (st) => !['Finalizada', 'Concluída', 'Cancelada', 'Inconsistência'].includes(st);
+                const tipoDe = (it) => (orderTypeCache.get(it.os) || it.tipo || '').toUpperCase();
+                const maeDe = (it) => {
+                    const m = manobraMaeCache.get(it.os);
+                    return (m && m !== '-') ? m : '';
+                };
+                // Equipes que já têm item de manobra conhecido: irmão aberto
+                // normalmente está com a mesma equipe.
+                const equipesComManobra = new Set(
+                    allGanttOrders
+                        .filter(it => tipoDe(it).startsWith('MA') || maeDe(it))
+                        .map(it => String(it.equipe || '').trim())
+                        .filter(Boolean)
+                );
+                const missExpirado = (os) => {
+                    const ts = manobraMaeMissCache.get(os) || 0;
+                    return !ts || (Date.now() - ts) >= MAE_MISS_TTL_MS;
+                };
+                const prioridade = (it) => {
+                    const t = tipoDe(it);
+                    if (t.startsWith('MA') && !maeDe(it)) return 0; // MA aberta sem mãe
+                    if (!t && equipesComManobra.has(String(it.equipe || '').trim())) return 1; // sem tipo, equipe de manobra
+                    return 2;
+                };
+                const candidatos = allGanttOrders
+                    .filter(it => isOpenStatus(it.status) && !maeDe(it) && missExpirado(it.os) && prioridade(it) < 2)
+                    .sort((a, b) => prioridade(a) - prioridade(b))
+                    .slice(0, MAE_FETCH_BUDGET);
 
                 let foundAnyMae = false;
-                for (const ma of openMAs) {
+                for (const cand of candidatos) {
                     if (rateLimited) break;
-                    const resp = await fetchJsonWithRetry(`${ORDER_API_BASE}${ma.os}`);
+                    const resp = await fetchJsonWithRetry(`${ORDER_API_BASE}${cand.os}`);
                     if (resp.ok && resp.data) {
+                        harvestTypesFromJSON(resp.data, cand.os);
                         const mae = extractManobraMae(resp.data);
-                        manobraMaeCache.set(ma.os, mae || '-');
-                        if (mae) foundAnyMae = true;
+                        if (mae) {
+                            manobraMaeCache.set(cand.os, mae);
+                            manobraMaeMissCache.delete(cand.os);
+                            foundAnyMae = true;
+                        } else {
+                            // Sem mãe nesta busca: registra miss com prazo,
+                            // em vez do '-' permanente de antes.
+                            manobraMaeMissCache.set(cand.os, Date.now());
+                        }
                         persistCaches();
                     }
                     await humanDelay();

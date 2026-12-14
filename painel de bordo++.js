@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Painel de Bordo ++ (S.A.D. Edition)
 // @namespace    marco.guedes.e259671
-// @version      5.2.3
-// @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam e Relogin Automático/Manual Blindado.
+// @version      5.3.0
+// @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam, Trava de Irmãos de Manobra + regra dos 15 min e Relogin Automático/Manual Blindado.
 // @author       Marco Guedes
-// @match        *https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
+// @match        https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
 // @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
 // @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/painel%20de%20bordo%2B%2B.js
 // @grant        window.open
@@ -63,6 +63,8 @@
     const DigiteamBridge = {
         byOs: {},          // OS -> item do Live_Gantt
         byManobraMae: {},  // Manobra_Mae -> [itens MA do Live_Gantt]
+        unknownOpenByEquipe: {}, // Equipe -> qtd de OSs abertas sem Tipo/Mãe (possível irmão)
+        MANOBRA_BAIXA_MS: 15 * 60 * 1000, // mãe ainda no Painel após isso = não finalizou de fato
         equipesDoDia: [],  // Lista de equipes da aba Equipes_Do_Dia
         totalItems: 0,
         lastFetchTs: 0,
@@ -110,6 +112,7 @@
                         }
                         const mapOs = {};
                         const mapMae = {};
+                        const mapUnknown = {};
                         data.liveGantt.forEach(row => {
                             const os = String(row.OS || '').trim();
                             const mae = String(row.Manobra_Mae || '').trim();
@@ -118,10 +121,19 @@
                             if (mae && mae !== '-') {
                                 if (!mapMae[mae]) mapMae[mae] = [];
                                 mapMae[mae].push(row);
+                            } else if (!this.isDoneStatus(row.Status_Gantt) && row.Status_Gantt !== 'Cancelada') {
+                                // OS aberta sem mãe conhecida: só é suspeita de
+                                // irmã se o Tipo também é desconhecido ou é MA.
+                                const tipo = String(row.Tipo || '').trim().toUpperCase();
+                                const eq = String(row.Equipe || '').trim();
+                                if (eq && (!tipo || tipo.startsWith('MA'))) {
+                                    mapUnknown[eq] = (mapUnknown[eq] || 0) + 1;
+                                }
                             }
                         });
                         this.byOs = mapOs;
                         this.byManobraMae = mapMae;
+                        this.unknownOpenByEquipe = mapUnknown;
                         this.equipesDoDia = Array.isArray(data.equipesDoDia) ? data.equipesDoDia : [];
                         this.totalItems = data.liveGantt.length;
                         this.lastFetchTs = Date.now();
@@ -143,6 +155,15 @@
         updateStatusBadge() {
             const el = document.getElementById('re-digiteam-status');
             if (el) el.textContent = this.statusLabel;
+        },
+
+        _doneSinceKey: 'cemig_manobra_done_since_v1',
+        _loadDoneSince() {
+            try { return JSON.parse(localStorage.getItem(this._doneSinceKey) || '{}') || {}; }
+            catch (_) { return {}; }
+        },
+        _saveDoneSince(map) {
+            try { localStorage.setItem(this._doneSinceKey, JSON.stringify(map)); } catch (_) {}
         },
 
         // Resolve informações do Digiteam para um serviço (-S) ou Manobra Mãe (-M)
@@ -167,15 +188,56 @@
                     if (r > bestRank) { bestRank = r; bestStatus = f.Status_Gantt; }
                 });
 
-                const allDone = ativos.length === 0 && filhos.some(f => this.isDoneStatus(f.Status_Gantt));
+                const allDoneKnown = ativos.length === 0 && filhos.some(f => this.isDoneStatus(f.Status_Gantt));
                 const codigos = [...new Set(filhos.map(f => String(f.Codigos || '').trim()).filter(Boolean))].join(' | ');
+
+                // Trava de irmãos + regra dos 15 min:
+                // - filha conhecida aberta -> status normal dela;
+                // - todas conhecidas done, mas há OS aberta sem mãe/tipo na
+                //   mesma equipe -> possível irmã, não declara finalizada;
+                // - todas done e mãe ainda no Painel após 15 min -> provável
+                //   item pendente/agendado sem equipe, volta a ser aberta;
+                // - dentro dos 15 min -> finalizada provisória (aguardando baixa).
+                let manobraState = ativos.length ? 'com_filha_aberta' : 'sem_filha_done';
+                let status = bestStatus;
+                let isDone = false;
+                let unknownSuspects = 0;
+                let doneElapsedMin = 0;
+                const doneMap = this._loadDoneSince();
+                if (allDoneKnown) {
+                    const equipesFilhos = [...new Set(filhos.map(f => String(f.Equipe || '').trim()).filter(Boolean))];
+                    unknownSuspects = equipesFilhos.reduce((acc, eq) => acc + (this.unknownOpenByEquipe[eq] || 0), 0);
+                    const assinatura = filhos.map(f => `${f.OS}:${f.Status_Gantt}`).sort().join('|');
+                    const registro = doneMap[key];
+                    if (!registro || registro.assinatura !== assinatura) {
+                        doneMap[key] = { ts: Date.now(), assinatura };
+                        this._saveDoneSince(doneMap);
+                    }
+                    doneElapsedMin = Math.floor((Date.now() - doneMap[key].ts) / 60000);
+                    if (unknownSuspects > 0) {
+                        manobraState = 'conferindo_irmaos';
+                        status = 'Conferindo irmãos';
+                    } else if ((Date.now() - doneMap[key].ts) >= this.MANOBRA_BAIXA_MS) {
+                        manobraState = 'mae_ainda_aberta';
+                        status = 'Mãe ainda aberta';
+                    } else {
+                        manobraState = 'aguardando_baixa';
+                        isDone = true;
+                    }
+                } else if (doneMap[key]) {
+                    delete doneMap[key];
+                    this._saveDoneSince(doneMap);
+                }
 
                 return {
                     source: 'MANOBRA_MAE',
                     equipes,
                     equipeLabel: equipes.join(', '),
-                    status: bestStatus,
-                    isDoneInDigiteam: allDone,
+                    status,
+                    isDoneInDigiteam: isDone,
+                    manobraState,
+                    unknownSuspects,
+                    doneElapsedMin,
                     isInconsistency: filhos.some(f => String(f.Status_Gantt || '').toLowerCase().includes('inconsist')),
                     codigos,
                     filhos
@@ -728,10 +790,10 @@
             .re-section-title { font-size: 13px; font-weight: 600; text-transform: uppercase; color: var(--re-text-secondary); }
             #output-area-3 { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; width: 100%; }
             .re-card-wrapper { background-color: #ffffff; border: 1px solid #d1d5db; border-radius: 6px; display: flex; flex-direction: column; justify-content: space-between; }
-            .is-normalized { border-top: 3px solid #16a34a; } .is-updated { border-top: 3px solid var(--re-accent-blue); }
+            .is-normalized { border-top: 3px solid #16a34a; } .is-updated { border-top: 3px solid var(--re-accent-blue); } .is-warning { border-top: 3px solid #f59e0b; }
             .re-card-top-bar { display: flex; justify-content: space-between; background-color: #f3f4f6; padding: 5px 10px; border-bottom: 1px solid #e5e7eb; font-size: 11px; font-weight: 600; color: #374151; }
             .re-card-badge { font-size: 10px; padding: 2px 6px; border-radius: 3px; text-transform: uppercase; }
-            .badge-new { background-color: #fee2e2; color: #991b1b; } .badge-update { background-color: #dbeafe; color: #1e40af; } .badge-norm { background-color: #dcfce7; color: #166534; }
+            .badge-new { background-color: #fee2e2; color: #991b1b; } .badge-update { background-color: #dbeafe; color: #1e40af; } .badge-norm { background-color: #dcfce7; color: #166534; } .badge-warn { background-color: #fef3c7; color: #92400e; }
             pre.info-card { background-color: #ffffff !important; color: #111827 !important; border: none !important; margin: 0 !important; padding: 12px !important; font-family: 'Consolas', 'Courier New', monospace !important; font-size: 12px !important; flex: 1; white-space: pre-wrap !important; }
             .re-card-footer { display: flex; justify-content: flex-end; gap: 6px; padding: 6px 10px; background-color: #f9fafb; border-top: 1px solid #e5e7eb; }
             .copy-button { background-color: var(--re-accent-blue) !important; color: #ffffff !important; border: none !important; border-radius: 4px !important; padding: 5px 12px !important; font-size: 11px !important; font-weight: 600 !important; cursor: pointer; }
@@ -1436,7 +1498,20 @@
         } else {
             const compFormatado = DataUtils.formatCurrency(ad.compSum);
             const isDoneDt = Boolean(ad.digiteamInfo?.isDoneInDigiteam);
-            if (isDoneDt) {
+            const manobraState = ad.digiteamInfo?.manobraState || '';
+            if (manobraState === 'conferindo_irmaos') {
+                wrapperExtraClass = 'is-warning';
+                badgeText = '⚠️ ITEM FINALIZADO — CONFERINDO IRMÃOS';
+                badgeClass = 'badge-warn';
+            } else if (manobraState === 'mae_ainda_aberta') {
+                wrapperExtraClass = 'is-warning';
+                badgeText = '⚠️ MÃE AINDA ABERTA — ITEM PENDENTE/AGENDADO?';
+                badgeClass = 'badge-warn';
+            } else if (isDoneDt && manobraState === 'aguardando_baixa') {
+                wrapperExtraClass = 'is-normalized';
+                badgeText = '⏳ ITENS FINALIZADOS — AGUARDANDO BAIXA DA MÃE';
+                badgeClass = 'badge-norm';
+            } else if (isDoneDt) {
                 wrapperExtraClass = 'is-normalized';
                 badgeText = `✅ ${ad.digiteamInfo.status.toUpperCase()} NO DIGITEAM`;
                 badgeClass = 'badge-norm';
@@ -1666,8 +1741,10 @@
                 if (staColIdx !== -1 && dt.status) {
                     const cellNode = table.cell(this.index(), staColIdx).node();
                     if (cellNode) {
-                        if (dt.isDoneInDigiteam) {
-                            $(cellNode).html(`<span style="color:#15803d; font-weight:700;" title="Concluída no Digiteam">✅ ${dt.status}</span>`);
+                        if (dt.manobraState === 'conferindo_irmaos' || dt.manobraState === 'mae_ainda_aberta') {
+                            $(cellNode).html(`<span style="color:#b45309; font-weight:700;" title="Não declarar finalizada: ${dt.manobraState === 'conferindo_irmaos' ? 'há OS aberta sem mãe conhecida na equipe' : 'mãe segue no Painel após 15 min dos itens finalizados'}">⚠️ ${dt.status}</span>`);
+                        } else if (dt.isDoneInDigiteam) {
+                            $(cellNode).html(`<span style="color:#15803d; font-weight:700;" title="Concluída no Digiteam">${dt.manobraState === 'aguardando_baixa' ? '⏳' : '✅'} ${dt.status}</span>`);
                         } else if (!rowData.sta || String(rowData.tag).toUpperCase() === 'M') {
                             $(cellNode).html(`<span style="color:#0f766e; font-weight:600;" title="Status via Digiteam">⚡ ${dt.status}</span>`);
                         }
