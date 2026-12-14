@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Painel de Bordo ++ (S.A.D. Edition)
 // @namespace    marco.guedes.e259671
-// @version      5.3.0
+// @version      5.3.1
 // @description  Painel corporativo avançado. Histórico Inteligente, Torre S.A.D. com Score PCADEC, Integração Bidirecional com Digiteam, Trava de Irmãos de Manobra + regra dos 15 min e Relogin Automático/Manual Blindado.
 // @author       Marco Guedes
 // @match        https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
@@ -760,6 +760,7 @@
             .re-dt-badge { font-size: 10px; padding: 2px 6px; border-radius: 3px; font-weight: 700; letter-spacing: 0.3px; }
             .re-dt-done { background: #166534; color: #dcfce7; border: 1px solid #22c55e; }
             .re-dt-live { background: #0f766e; color: #ccfbf1; border: 1px solid #14b8a6; }
+            .re-dt-warn { background: #92400e; color: #fef3c7; border: 1px solid #f59e0b; }
             .re-alert-location { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
             .re-alert-location .re-alim { color: rgba(255, 255, 255, 0.75); font-size: 12px; background-color: rgba(0, 0, 0, 0.25); padding: 2px 7px; border-radius: 4px; }
 
@@ -1452,6 +1453,8 @@
         if (isDoneDt) {
             const labelDone = dt.isInconsistency ? 'INCONSISTÊNCIA' : dt.status.toUpperCase();
             dtBadge = `<span class="re-dt-badge re-dt-done" title="Atualizado em tempo real pelo Digiteam">✅ ${labelDone} NO DIGITEAM (EQ ${dt.equipeLabel || ad.numV})</span>`;
+        } else if (dt && (dt.manobraState === 'conferindo_irmaos' || dt.manobraState === 'mae_ainda_aberta')) {
+            dtBadge = `<span class="re-dt-badge re-dt-warn" title="Não declarar finalizada: conferir itens da manobra">⚠️ EQ ${dt.equipeLabel || ad.numV} • ${dt.status}</span>`;
         } else if (dt && dt.equipeLabel) {
             dtBadge = `<span class="re-dt-badge re-dt-live" title="Equipe e status lidos em tempo real do Digiteam">⚡ EQ ${dt.equipeLabel} • ${dt.status}</span>`;
         }
