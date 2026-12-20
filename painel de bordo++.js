@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Painel de Bordo ++ (S.A.D. Edition)
 // @namespace    marco.guedes.e259671
-// @version      5.3.2
+// @version      5.4.0
 // @description  Painel corporativo avançado. Carrega a ferramenta do porteiro do autor.
 // @author       Marco Guedes
 // @match        https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
@@ -14,6 +14,7 @@
 // @connect      googleusercontent.com
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
+// @grant        GM_notification
 // ==/UserScript==
 (function () {
   'use strict';
