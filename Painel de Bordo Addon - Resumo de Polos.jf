@@ -1,15 +1,16 @@
 // ==UserScript==
 // @name         Painel de Bordo Addon - Resumo de Polos
 // @namespace    marco.guedes.e259671
-// @version      4.0.1
+// @version      4.0.2
 // @description  Cria cards de resumo quantitativo de serviços por município (Tela Local), por tipo (Tela COD) e Equipes em tela por turno (Manhã/Tarde/Noite) via integração Digiteam.
 // @author       Marco Guedes
-// @match        *https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
-// @grant        none
+// @match        https://geo.cemig.com.br/painel_de_bordo/Geo/Clientes*
 
 // @grant        GM_xmlhttpRequest
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
+// @updateURL    https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/Painel%20de%20Bordo%20Addon%20-%20Resumo%20de%20Polos.jf
+// @downloadURL  https://raw.githubusercontent.com/SOADGmr/realenergy-tools/main/Painel%20de%20Bordo%20Addon%20-%20Resumo%20de%20Polos.jf
 // ==/UserScript==
 (function () {
   'use strict';
